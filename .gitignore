@@ -1,7 +1,9 @@
-.coverage
-.hypothesis
-.pytest_cache
+.mypy_cache/
+.hypothesis/
+.pytest_cache/
 .vscode/
-htmlcov
+.venv/
+htmlcov/
 src/__pycache__/
 tests/__pycache__/
+.coverage
