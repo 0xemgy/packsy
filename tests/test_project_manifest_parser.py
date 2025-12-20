@@ -17,6 +17,19 @@ def test_valid():
     parser.run()
 
     assert parser.get_success() is True
+    assert parser.get_packages() == [
+            { "path" : "cmake/script_a"           , "url" : "https://example.com/script_a.git"      , "ref" : "v3.5.2"                                    , "cached" : False    },
+            { "path" : "src/bsw/package_a"        , "url" : "https://example.com/package_a.git"     , "ref" : "v1.0.0"                                    , "cached" : False    },
+            { "path" : "src/bsw/package_b"        , "url" : "https://example.com/package_b.git"     , "ref" : "main"                                      , "cached" : False    },
+            { "path" : "src/bsw/package_c"        , "url" : "https://example.com/package_c.git"     , "ref" : "19a22417"                                  , "cached" : False    },
+            { "path" : "src/bsw/package_d"        , "url" : "https://example.com/package_d.git"     , "ref" : "12a2541705e783112cb894a8232bd1f19caaced1"  , "cached" : False    },
+            { "path" : "tests/bsw/test_package_a" , "url" : "https://example.com/test_package_a.git", "ref" : "v1.0.0"                                    , "cached" : False    },
+            { "path" : "tests/bsw/test_package_b" , "url" : "https://example.com/test_package_b.git", "ref" : "main"                                      , "cached" : False    },
+            { "path" : "tests/bsw/test_package_c" , "url" : "https://example.com/test_package_c.git", "ref" : "12a645f2"                                  , "cached" : False    },
+            { "path" : "tests/bsw/test_package_d" , "url" : "https://example.com/test_package_d.git", "ref" : "1573765705e783112cb894a8232bd1f14676547a"  , "cached" : False    },
+            { "path" : "tools/tool_a"             , "url" : "https://example.com/tool_a.git"        , "ref" : "v2.1.0"                                    , "cached" : True     },
+    ]
+
 
 def test_file_does_not_exist():
     parser = ProjectManifestParser(

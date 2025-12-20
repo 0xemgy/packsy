@@ -11,6 +11,7 @@ class ProjectManifestParser:
         self.manifest_dir = manifest_dir
         self.manifest_name = manifest_name
         self.manifest_path = f"{manifest_dir}/{manifest_name}"
+        self.packages = None
         self.success = True
 
     def run(self) -> None:
@@ -58,8 +59,14 @@ class ProjectManifestParser:
             if not self._validate_duplicates(packages):
                 self.success = False
 
+        if self.success:
+            self.packages = packages
+
     def get_success(self) -> bool:
         return self.success
+
+    def get_packages(self) -> list:
+        return self.packages
 
     def _validate_keys(self, package: dict, i: int) -> bool:
         success = True
@@ -209,3 +216,4 @@ class ProjectManifestParser:
                 urls.add(url)
 
         return success
+
