@@ -1,11 +1,13 @@
 import argparse
 from datetime import datetime, timezone
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+from pathlib import Path
 import tomllib as toml
 from typing import List
 
@@ -16,7 +18,10 @@ GITIGNORE = ".gitignore"
 GITIGNORE_START_SENTINEL = "# packsy start (auto-generated, do not edit)"
 GITIGNORE_END_SENTINEL = "# packsy end (auto-generated, do not edit)"
 
-def on_rm_error( func, path, exc_info):
+CACHE_DIR = Path.home() / ".packsy" / "git_cache"
+CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+def on_rm_error(func, path, exc_info):
     os.chmod(path, stat.S_IWRITE)
     os.unlink(path)
 
@@ -33,7 +38,7 @@ def write_lockfile(installed_packages, path):
         f.write(f"# Generated at: {timestamp}\n\n")
         f.write("[packages]\n")
 
-        for pkg in installed_packages:
+        for pkg in sorted(installed_packages, key=lambda p: p["path"]):
             path_string = f'"{pkg["path"]}"'
             url = f'"{pkg["url"]}"'
             ref = f'"{pkg["ref"]}"'
@@ -50,8 +55,7 @@ def write_lockfile(installed_packages, path):
             f.write(line)
 
 def update_gitignore(packages):
-    paths = [pkg["path"] for pkg in packages]
-
+    paths = [pkg["path"].rstrip("/") for pkg in packages]
     new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
 
     if not os.path.exists(GITIGNORE):
@@ -64,148 +68,153 @@ def update_gitignore(packages):
         if GITIGNORE_START_SENTINEL in content and GITIGNORE_END_SENTINEL in content:
             before, _, rest = content.partition(GITIGNORE_START_SENTINEL)
             _, _, after = rest.partition(GITIGNORE_END_SENTINEL)
-
-            if before.strip():
-                before = before.rstrip("\n") + "\n\n"
-            else:
-                before = ""
-
-            if after.strip():
-                after = "\n" + after.lstrip("\n")
-            else:
-                after = ""
-
+            before = (before.rstrip("\n") + "\n\n") if before.strip() else ""
+            after = ("\n" + after.lstrip("\n")) if after.strip() else ""
             content = before + new_block + after
         else:
-            if content.strip():
-                content = content.rstrip("\n") + "\n\n" + new_block
-            else:
-                content = new_block
+            content = (content.rstrip("\n") + "\n\n" + new_block) if content.strip() else new_block
 
         with open(GITIGNORE, "w") as f:
             f.write(content)
 
 def parse_ls_remote(output):
     output = output.decode("utf-8", errors="replace")
-
-    index = {
-        "ref": {},
-        "tag": {},
-        "head": {},
-        "sha": {},
-        "short_sha_7": {},
-        "short_sha_8": {},
-    }
-
+    index = {"ref": {}, "tag": {}, "head": {}, "sha": {}, "short_sha_7": {}, "short_sha_8": {}}
     for line in output.splitlines():
         sha, ref = line.strip().split("\t", 1)
-
-        if ref == "HEAD" or ref.endswith("^{}"):
+        if ref == "HEAD":
             continue
-
         entry = {"sha": sha, "ref": ref}
-
         index["ref"][ref] = entry
-
         if ref.startswith("refs/tags/"):
-            ref = ref.removeprefix("refs/tags/")
-            index["tag"][ref] = entry
-
+            index["tag"][ref.removeprefix("refs/tags/")] = entry
         if ref.startswith("refs/heads/"):
-            ref = ref.removeprefix("refs/heads/")
-            index["head"][ref] = entry
-
+            index["head"][ref.removeprefix("refs/heads/")] = entry
         index["sha"][sha] = entry
         index["short_sha_7"][sha[:7]] = entry
         index["short_sha_8"][sha[:8]] = entry
-
     return index
 
 def resolve_ref(index, name):
     for key in ["ref", "tag", "head", "sha", "short_sha_7", "short_sha_8"]:
         if ref := index[key].get(name):
             return ref
-
     return None
 
-def main():
-    parser = argparse.ArgumentParser()
-    # TODO add update command that only updates if ref has changed and does not delete if dirty and warns instead
-    # TODO add check command that checks if all package semver dependencies are satisfied
-    # TODO add optional wildcard for path filtering
-    parser.add_argument("command", choices=["install"])
-    args = parser.parse_args()
+def url_to_cache_folder(url: str) -> Path:
+    # Replace scheme separator and all illegal characters with underscore
+    safe_name = re.sub(r'[^0-9A-Za-z._-]', '_', url)
+    return CACHE_DIR / safe_name
 
-    try:
-        if args.command == "install":
-            install()
-    except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
-        sys.exit(1)
+def ensure_cache_repo(url: str) -> Path:
+    cache_path = url_to_cache_folder(url)
+    if not cache_path.exists():
+        print(f"Cloning cache for {url} ...")
+        subprocess.run(["git", "clone", "--bare", url, str(cache_path)], check=True)
+    else:
+        subprocess.run(["git", "-C", str(cache_path), "fetch", "--prune", "origin"], check=True)
+    return cache_path
 
-    sys.exit(0)
+def is_dirty(path: Path) -> bool:
+    result = subprocess.run(["git", "status", "--porcelain"], cwd=path,
+                            capture_output=True, text=True)
+    return bool(result.stdout.strip())
 
-def install():
+def materialize_package(path: Path, sha: str, cache_repo: Path, use_symlink=True):
+    if path.exists():
+        if path.is_symlink() or path.is_dir():
+            shutil.rmtree(path, ignore_errors=False, onerror=on_rm_error)
+
+    if use_symlink:
+        store_path = cache_repo / sha
+        if not store_path.exists():
+            subprocess.run([
+                "git", "-C", str(cache_repo),
+                "-c", "advice.detachedHead=false",
+                "worktree", "add", str(store_path), sha
+            ], check=True)
+        path.symlink_to(store_path, target_is_directory=True)
+    else:
+        subprocess.run([
+            "git", "clone", "--progress", str(cache_repo), str(path)
+        ], check=True)
+        subprocess.run([
+            "git", "-C", str(path), "-c", "advice.detachedHead=false", "checkout", sha
+        ], check=True)
+
+def load_lockfile():
+    if os.path.exists(PACKSY_LOCK_TOML):
+        with open(PACKSY_LOCK_TOML, "rb") as f:
+            return toml.load(f).get("packages", {})
+    return {}
+
+def install(fresh=False):
     with open(PACKSY_TOML, "rb") as f:
         data = toml.load(f)
-
     packages = data["packages"]
-    total = len(packages)
-
-    # TODO Get lock data from packsy.lock.toml and skip installation if already up to date
+    lock_data = load_lockfile() if not fresh else {}
     installed_packages = []
 
-    # Install packages
-    tic_all = time.perf_counter()
-
-    # TODO run installations in parallel if possible and show progress bar for each and overall progress bar for all installations
-    for i, (path, pkg) in enumerate(data["packages"].items(), start=1):
+    total = len(packages)
+    for i, (path, pkg) in enumerate(packages.items(), start=1):
         url = pkg["url"]
         ref = pkg["ref"]
-
-        # TODO get cache flag and cache and use symlink if cache hit and flag is set
-
-        tic = time.perf_counter()
+        use_symlink = pkg.get("symlink", True)
         print(f"\n[{i}/{total}] Installing '{path}' from {url}@{ref} ...")
 
-        # TODO do not delete if already up to date
-        # TODO do not delete if dirty and warn instead
-        # TODO do not delete if not empty but different git repo or no git repo and warn instead
-        if os.path.exists(path):
-            if os.path.islink(path):
-                os.rmdir(path)
-            else:
-                shutil.rmtree(path, ignore_errors=False, onexc=on_rm_error)
+        path_obj = Path(path)
 
+        cache_repo = ensure_cache_repo(url)
         index = parse_ls_remote(subprocess.run(["git", "ls-remote", url], stdout=subprocess.PIPE).stdout)
-
-        if not (resolved_ref := resolve_ref(index, ref)):
+        resolved_ref = resolve_ref(index, ref)
+        if not resolved_ref:
             raise ValueError(f"Reference '{ref}' not found in repository '{url}'")
-
-        full_ref = resolved_ref["ref"]
         sha = resolved_ref["sha"]
 
-        # TODO use some nice progress bar instead of git's built in progress and hide git output
-        subprocess.run(["git", "clone", "--revision", sha, "--progress", url, path])
-
-        toc = time.perf_counter()
-        print(f"Installed '{path}' in {toc - tic:.2f} seconds")
+        lock_sha = lock_data.get(path, {}).get("sha")
+        skip = (lock_sha == sha and path_obj.exists() and not is_dirty(path_obj))
+        if skip:
+            print(f"Skipping '{path}' (already up to date)")
+        else:
+            materialize_package(path_obj, sha, cache_repo, use_symlink)
+            print(f"Installed '{path}' at SHA {sha}")
 
         installed_packages.append({
             "path": path,
             "url": url,
             "ref": ref,
-            "resolved_ref": full_ref,
+            "resolved_ref": resolved_ref["ref"],
             "sha": sha,
         })
 
-    toc_all = time.perf_counter()
-    print(f"\nAll packages installed in {toc_all - tic_all:.2f} seconds")
+    # Only write lockfile if changed
+    current_paths = set(pkg["path"] for pkg in installed_packages)
+    lock_paths = set(lock_data.keys())
+    if installed_packages != list(lock_data.values()) or current_paths != lock_paths:
+        write_lockfile(installed_packages, PACKSY_LOCK_TOML)
+        update_gitignore(installed_packages)
 
-    installed_packages_sorted = sorted(installed_packages, key=lambda p: p["path"])
+    print(f"\nAll packages processed")
 
-    write_lockfile(installed_packages_sorted, PACKSY_LOCK_TOML)
-    update_gitignore(installed_packages_sorted)
+def update_packages():
+    # behaves like install() but updates packages if a newer SHA exists
+    print("Updating packages...")
+    install(fresh=False)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["install", "update"])
+    args = parser.parse_args()
+    try:
+        if args.command == "install":
+            fresh = not os.path.exists(PACKSY_LOCK_TOML)
+            install(fresh=fresh)
+        elif args.command == "update":
+            update_packages()
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 
 if __name__ == "__main__":
     main()
