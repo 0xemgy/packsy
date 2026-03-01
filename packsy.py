@@ -1,4 +1,5 @@
 import argparse
+from datetime import datetime, timezone
 import os
 import shutil
 import stat
@@ -9,6 +10,7 @@ import tomllib as toml
 from typing import List
 
 PACKSY_TOML = "packsy.toml"
+PACKSY_LOCK_TOML = "packsy.lock.toml"
 GITIGNORE = ".gitignore"
 
 GITIGNORE_START_SENTINEL = "# packsy start (auto-generated, do not edit)"
@@ -18,55 +20,82 @@ def on_rm_error( func, path, exc_info):
     os.chmod(path, stat.S_IWRITE)
     os.unlink(path)
 
-# Update .gitignore in the same directory as PACKSY_TOML
-# def update_gitignore(paths: List[str]):
-#     # Prepare block lines
-#     unique_sorted = sorted(dict.fromkeys(paths))
-#     block_lines = [start_marker + "\n"]
-#     for p in unique_sorted:
-#         block_lines.append(p.rstrip() + "\n")
-#     block_lines.append(end_marker + "\n")
+def write_lockfile(installed_packages, path):
+    path_w = max(len(pkg["path"]) for pkg in installed_packages)
+    url_w = max(len(pkg["url"]) for pkg in installed_packages)
+    ref_w = max(len(pkg["ref"]) for pkg in installed_packages)
+    resolved_w = max(len(pkg["resolved_ref"]) for pkg in installed_packages)
+    sha_w = max(len(pkg["sha"]) for pkg in installed_packages)
 
-#     if not os.path.exists(gitignore):
-#         # Create new .gitignore with the block
-#         with open(gitignore, "w", newline="\n") as gf:
-#             gf.writelines(block_lines)
-#         return
+    with open(path, "w") as f:
+        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S %Z")
+        f.write("# Packsy lock-file (auto-generated, do not edit)\n")
+        f.write(f"# Generated at: {timestamp}\n\n")
+        f.write("[packages]\n")
 
-#     # Read existing file
-#     with open(gitignore, "r", encoding="utf-8", errors="surrogateescape") as gf:
-#         lines = gf.readlines()
+        for pkg in installed_packages:
+            path_string = f'"{pkg["path"]}"'
+            url = f'"{pkg["url"]}"'
+            ref = f'"{pkg["ref"]}"'
+            resolved_ref = f'"{pkg["resolved_ref"]}"'
+            sha = f'"{pkg["sha"]}"'
+            line = (
+                f'{path_string:<{path_w+2}} = {{ '
+                f'url = {url:<{url_w+2}}, '
+                f'ref = {ref:<{ref_w+2}}, '
+                f'resolved_ref = {resolved_ref:<{resolved_w+2}}, '
+                f'sha = {sha:<{sha_w+2}} '
+                f'}}\n'
+            )
+            f.write(line)
 
-#     # Find markers
-#     start_idx = end_idx = None
-#     for i, ln in enumerate(lines):
-#         if start_marker in ln:
-#             start_idx = i
-#             break
-#     for i, ln in enumerate(lines):
-#         if end_marker in ln:
-#             end_idx = i
-#             break
+def parse_ls_remote(output):
+    output = output.decode("utf-8", errors="replace")
 
-#     if start_idx is not None and end_idx is not None and start_idx <= end_idx:
-#         # Replace inclusive range
-#         new_lines = lines[:start_idx] + block_lines + lines[end_idx+1:]
-#     else:
-#         # Append at end (ensure file ends with newline)
-#         if len(lines) == 0 or not lines[-1].endswith("\n"):
-#             lines[-1] = lines[-1] + "\n"
-#         new_lines = lines + ["\n"] + block_lines
+    index = {
+        "ref": {},
+        "tag": {},
+        "head": {},
+        "sha": {},
+        "short_sha_7": {},
+        "short_sha_8": {},
+    }
 
-#     with open(gitignore, "w", encoding="utf-8", newline="\n") as gf:
-#         gf.writelines(new_lines)
-# pkg_paths = [pkg.get("path", "") for pkg in packages]
-# _update_gitignore(pkg_paths, gitignore_path)
+    for line in output.splitlines():
+        sha, ref = line.strip().split("\t", 1)
 
+        if ref == "HEAD" or ref.endswith("^{}"):
+            continue
 
+        entry = {"sha": sha, "ref": ref}
 
+        index["ref"][ref] = entry
+
+        if ref.startswith("refs/tags/"):
+            ref = ref.removeprefix("refs/tags/")
+            index["tag"][ref] = entry
+
+        if ref.startswith("refs/heads/"):
+            ref = ref.removeprefix("refs/heads/")
+            index["head"][ref] = entry
+
+        index["sha"][sha] = entry
+        index["short_sha_7"][sha[:7]] = entry
+        index["short_sha_8"][sha[:8]] = entry
+
+    return index
+
+def resolve_ref(index, name):
+    for key in ["ref", "tag", "head", "sha", "short_sha_7", "short_sha_8"]:
+        if ref := index[key].get(name):
+            return ref
+
+    return None
 
 def main():
     parser = argparse.ArgumentParser()
+    # TODO add update command that only updates if ref has changed and does not delete if dirty and warns instead
+    # TODO add check command that checks if all package semver dependencies are satisfied
     parser.add_argument("command", choices=["install"])
     args = parser.parse_args()
 
@@ -86,39 +115,62 @@ def install():
     packages = data["packages"]
     total = len(packages)
 
+    # TODO Get lock data from packsy.lock.toml and skip installation if already up to date
+    installed_packages = []
+
     # Install packages
     tic_all = time.perf_counter()
 
-    for i, pkg in enumerate(packages, start=1):
-        path = pkg["path"]
+    # TODO run installations in parallel if possible and show progress bar for each and overall progress bar for all installations
+    for i, (path, pkg) in enumerate(data["packages"].items(), start=1):
         url = pkg["url"]
         ref = pkg["ref"]
+
+        # TODO get cache flag and cache and use symlink if cache hit and flag is set
 
         tic = time.perf_counter()
         print(f"\n[{i}/{total}] Installing '{path}' from {url}@{ref} ...")
 
+        # TODO do not delete if already up to date
+        # TODO do not delete if dirty and warn instead
+        # TODO do not delete if not empty but different git repo or no git repo and warn instead
         if os.path.exists(path):
             if os.path.islink(path):
                 os.rmdir(path)
             else:
                 shutil.rmtree(path, ignore_errors=False, onexc=on_rm_error)
 
-        subprocess.run(
-            ["git", "clone", "--branch", ref, "--progress", url, path],
-            check=True,
-            stderr=sys.stderr
-        )
+        index = parse_ls_remote(subprocess.run(["git", "ls-remote", url], stdout=subprocess.PIPE).stdout)
+
+        if not (resolved_ref := resolve_ref(index, ref)):
+            raise ValueError(f"Reference '{ref}' not found in repository '{url}'")
+
+        full_ref = resolved_ref["ref"]
+        sha = resolved_ref["sha"]
+
+        # TODO use some nice progress bar instead of git's built in progress and hide git output
+        subprocess.run(["git", "clone", "--revision", sha, "--progress", url, path])
 
         toc = time.perf_counter()
         print(f"Installed '{path}' in {toc - tic:.2f} seconds")
 
+        installed_packages.append({
+            "path": path,
+            "url": url,
+            "ref": ref,
+            "resolved_ref": full_ref,
+            "sha": sha,
+        })
+
     toc_all = time.perf_counter()
     print(f"\nAll packages installed in {toc_all - tic_all:.2f} seconds")
 
+    installed_packages_sorted = sorted(installed_packages, key=lambda p: p["path"])
+    write_lockfile(installed_packages_sorted, PACKSY_LOCK_TOML)
+
     # Update .gitignore
-    pkg_paths = [pkg.get("path", "") for pkg in packages]
-    pkg_paths = sorted(dict.fromkeys(pkg_paths))
-    new_block = "\n".join([GITIGNORE_START_SENTINEL, *pkg_paths, GITIGNORE_END_SENTINEL]) + "\n"
+    paths = [pkg["path"] for pkg in installed_packages_sorted]
+    new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
 
     if not os.path.exists(GITIGNORE):
         with open(GITIGNORE, "w") as f:
