@@ -49,6 +49,42 @@ def write_lockfile(installed_packages, path):
             )
             f.write(line)
 
+def update_gitignore(packages):
+    paths = [pkg["path"] for pkg in packages]
+
+    new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
+
+    if not os.path.exists(GITIGNORE):
+        with open(GITIGNORE, "w") as f:
+            f.write(new_block)
+    else:
+        with open(GITIGNORE, "r") as f:
+            content = f.read()
+
+        if GITIGNORE_START_SENTINEL in content and GITIGNORE_END_SENTINEL in content:
+            before, _, rest = content.partition(GITIGNORE_START_SENTINEL)
+            _, _, after = rest.partition(GITIGNORE_END_SENTINEL)
+
+            if before.strip():
+                before = before.rstrip("\n") + "\n\n"
+            else:
+                before = ""
+
+            if after.strip():
+                after = "\n" + after.lstrip("\n")
+            else:
+                after = ""
+
+            content = before + new_block + after
+        else:
+            if content.strip():
+                content = content.rstrip("\n") + "\n\n" + new_block
+            else:
+                content = new_block
+
+        with open(GITIGNORE, "w") as f:
+            f.write(content)
+
 def parse_ls_remote(output):
     output = output.decode("utf-8", errors="replace")
 
@@ -96,6 +132,7 @@ def main():
     parser = argparse.ArgumentParser()
     # TODO add update command that only updates if ref has changed and does not delete if dirty and warns instead
     # TODO add check command that checks if all package semver dependencies are satisfied
+    # TODO add optional wildcard for path filtering
     parser.add_argument("command", choices=["install"])
     args = parser.parse_args()
 
@@ -166,42 +203,9 @@ def install():
     print(f"\nAll packages installed in {toc_all - tic_all:.2f} seconds")
 
     installed_packages_sorted = sorted(installed_packages, key=lambda p: p["path"])
+
     write_lockfile(installed_packages_sorted, PACKSY_LOCK_TOML)
-
-    # Update .gitignore
-    paths = [pkg["path"] for pkg in installed_packages_sorted]
-    new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
-
-    if not os.path.exists(GITIGNORE):
-        with open(GITIGNORE, "w") as f:
-            f.write(new_block)
-    else:
-        with open(GITIGNORE, "r") as f:
-            content = f.read()
-
-        if GITIGNORE_START_SENTINEL in content and GITIGNORE_END_SENTINEL in content:
-            before, _, rest = content.partition(GITIGNORE_START_SENTINEL)
-            _, _, after = rest.partition(GITIGNORE_END_SENTINEL)
-
-            if before.strip():
-                before = before.rstrip("\n") + "\n\n"
-            else:
-                before = ""
-
-            if after.strip():
-                after = "\n" + after.lstrip("\n")
-            else:
-                after = ""
-
-            content = before + new_block + after
-        else:
-            if content.strip():
-                content = content.rstrip("\n") + "\n\n" + new_block
-            else:
-                content = new_block
-
-        with open(GITIGNORE, "w") as f:
-            f.write(content)
+    update_gitignore(installed_packages_sorted)
 
 if __name__ == "__main__":
     main()
