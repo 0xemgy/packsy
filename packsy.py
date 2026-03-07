@@ -1,0 +1,303 @@
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import logging
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import time
+import tomllib as toml
+import tqdm
+
+PACKSY_CACHE_ENV_VAR = "PACKSY_CACHE"
+PACKSY_CACHE_DEFAULT_DIR = Path.home() / ".packsy" / "cache"
+PACKSY_TOML = "packsy.toml"
+PACKSY_LOCK_TOML = "packsy_lock.toml"
+GITIGNORE = ".gitignore"
+GITIGNORE_START_SENTINEL = "# packsy start (auto-generated, do not edit)"
+GITIGNORE_END_SENTINEL = "# packsy end (auto-generated, do not edit)"
+
+def on_rmtree_exc(func, path, exc_info):
+    os.chmod(path, stat.S_IWRITE)
+    os.unlink(path)
+
+
+def git_util_clone(url: str, dest: Path) -> None:   
+    subprocess.run(["git", "clone", url, str(dest)], check=True)
+
+def git_util_clone_bare(url: str, dest: Path) -> None:   
+    subprocess.run(["git", "clone", "--bare", url, str(dest)], check=True)
+
+def git_util_fetch(repo_dir: Path, url: str) -> None:
+    subprocess.run(["git", "-C", str(repo_dir), "fetch", url], check=True)
+
+def git_util_checkout(repo_dir: Path, sha: str) -> None:
+    subprocess.run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha], check=True)
+
+def git_util_get_head_sha(repo_dir):
+    return subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        text=True,
+        stderr=subprocess.DEVNULL
+    ).strip()
+
+def git_util_resolve_ref_local(repo_dir, ref):
+    candidates = [
+        f"refs/tags/{ref}",
+        f"refs/heads/{ref}",
+        ref
+    ]
+
+    for r in candidates:
+        try:
+            sha = subprocess.check_output(
+                ["git", "-C", str(repo_dir), "rev-parse", r],
+                text=True,
+                stderr=subprocess.DEVNULL
+            ).strip()
+            return {"ref": r, "sha": sha}
+        except subprocess.CalledProcessError:
+            continue
+
+    return None
+
+
+def resolve_ref(remotes, name):
+    for key in remotes.keys():
+        if ref := remotes[key].get(name):
+            return ref
+    return None
+
+def determine_cache_dir():
+    env = os.getenv(PACKSY_CACHE_ENV_VAR)
+
+    if env:
+        return Path(env)
+    else:
+        return PACKSY_CACHE_DEFAULT_DIR
+
+def determine_repo_cache_dir(cache_dir: Path, url: str) -> Path:
+    url = url.replace(".git", "")
+
+    if url.startswith("git@"):
+        url = url.replace("git@", "")
+        host, path = url.split(":", 1)
+    else:
+        host, path = url.split("://", 1)[1].split("/", 1)
+
+    host = host.split(".", 1)[0]
+    path = path.replace("/", "_")
+
+    name = host + "_" + path
+
+    return cache_dir / name
+
+def write_lockfile(packages: list, lockfile_path: Path):
+    path_w = max(len(path) for (path, _ ) in packages.items())
+    url_w = max(len(pkg["url"]) for (_, pkg) in packages.items())
+    ref_w = max(len(pkg["ref"]) for (__import__, pkg) in packages.items())
+    symlink_w = len("false")
+    resolved_w = max(len(pkg["resolved_ref"]) for (__import__, pkg) in packages.items())
+    sha_w = max(len(pkg["sha"]) for (__import__, pkg) in packages.items())
+
+    with open(lockfile_path, "w") as f:
+        f.write("# Packsy lock-file (auto-generated, do not edit)\n")
+        f.write("[packages]\n")
+
+        for (path, pkg) in packages.items():
+            path_string = f'"{path}"'
+            url = f'"{pkg["url"]}"'
+            ref = f'"{pkg["ref"]}"'
+            symlink = f'"{pkg["symlink"].__str__().lower()}"'
+            resolved_ref = f'"{pkg["resolved_ref"]}"'
+            sha = f'"{pkg["sha"]}"'
+            line = (
+                f'{path_string:<{path_w+2}} = {{ '
+                f'url = {url:<{url_w+2}}, '
+                f'ref = {ref:<{ref_w+2}}, '
+                f'symlink = {symlink:<{symlink_w+2}}, '
+                f'resolved_ref = {resolved_ref:<{resolved_w+2}}, '
+                f'sha = {sha:<{sha_w+2}} '
+                f'}}\n'
+            )
+            f.write(line)
+
+def update_gitignore(packages):
+    paths = [path.rstrip("/") for (path, _) in packages.items()]
+    new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
+
+    if not os.path.exists(GITIGNORE):
+        with open(GITIGNORE, "w") as f:
+            f.write(new_block)
+    else:
+        with open(GITIGNORE, "r") as f:
+            content = f.read()
+
+        if GITIGNORE_START_SENTINEL in content and GITIGNORE_END_SENTINEL in content:
+            before, _, rest = content.partition(GITIGNORE_START_SENTINEL)
+            _, _, after = rest.partition(GITIGNORE_END_SENTINEL)
+            before = (before.rstrip("\n") + "\n\n") if before.strip() else ""
+            after = ("\n" + after.lstrip("\n")) if after.strip() else ""
+            content = before + new_block + after
+        else:
+            content = (content.rstrip("\n") + "\n\n" + new_block) if content.strip() else new_block
+
+        with open(GITIGNORE, "w") as f:
+            f.write(content)
+
+def remove_package(logger, package_path):
+    if Path(package_path).exists():
+        if Path(package_path).is_symlink():
+            logger.info(f"Removing existing symlink {package_path}")
+            Path(package_path).unlink() 
+        elif Path(package_path).is_dir():
+            logger.info(f"Removing existing dir {package_path}")
+            shutil.rmtree(package_path, onexc=on_rmtree_exc)
+        else:
+            logger.info(f"Removing existing file {package_path}")
+            Path(package_path).unlink()
+    
+
+def process_package(logger, package_path, package_config, cache_dir):
+    tic = time.perf_counter()
+
+    repo_cache_dir = determine_repo_cache_dir(cache_dir, package_config["url"])
+    logger.info(f"Checking cache for {package_path} at {repo_cache_dir}")
+
+    if not repo_cache_dir.exists():
+        logger.info(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
+        logger.info(f"Cloning {package_path} from {package_config['url']} into cache")
+        git_util_clone_bare(package_config["url"], repo_cache_dir)    
+    elif package_config["is_fresh"]:
+        logger.info(f"Fetching updates for {package_path} from {package_config['url']} into cache")
+        git_util_fetch(repo_cache_dir, package_config["url"])
+
+    resolved_ref = git_util_resolve_ref_local(repo_cache_dir, package_config["ref"])
+
+    if not resolved_ref:
+        raise Exception(
+            f"Could not resolve ref {package_config['ref']} for {package_path} in {repo_cache_dir}"
+        )
+    logger.info(f"Resolved ref {package_config['ref']} to {resolved_ref["sha"]} for {package_path}")
+
+    checkout_cache_dir = repo_cache_dir / resolved_ref["sha"]
+    if not checkout_cache_dir.exists():
+        logger.info(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
+        logger.info(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
+        git_util_clone(repo_cache_dir, checkout_cache_dir)
+        git_util_checkout(checkout_cache_dir, resolved_ref["sha"])
+    else:
+        logger.info(f"Checkout cache directory for {package_path} already exists: {checkout_cache_dir}")
+    
+    if package_config["symlink"]:
+        if Path(package_path).exists() and Path(package_path).is_symlink() and Path(package_path).resolve() == checkout_cache_dir.resolve():
+            logger.info(f"Symlink for {package_path} already exists and is correct, skipping")
+        else:
+            if Path(package_path).exists():
+                remove_package(logger, package_path)
+
+            logger.info(f"Creating symlink for {package_path} to {checkout_cache_dir}")
+            Path(package_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(package_path).symlink_to(checkout_cache_dir, target_is_directory=True)
+    else:
+        if  Path(package_path).exists() and not Path(package_path).is_symlink() and git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"]:
+            logger.info(f"{package_path} already exists and is at the correct commit, skipping")
+        else:
+            if Path(package_path).exists():
+                remove_package(logger, package_path)
+
+            logger.info(f"Copying {checkout_cache_dir} to {package_path}")
+            shutil.copytree(str(checkout_cache_dir), str(package_path))
+
+    installed_package = {
+        **package_config,
+        "resolved_ref": resolved_ref["ref"],
+        "sha": resolved_ref["sha"],
+    }
+
+    logger.info(f"Installed {package_path}: {installed_package}")
+    
+    toc = time.perf_counter()
+    logger.info(f"Installing {package_path} from cache in {toc - tic:0.2f} seconds")
+
+    return package_path, installed_package
+
+def load_lockfile():
+    if os.path.exists(PACKSY_LOCK_TOML):
+        with open(PACKSY_LOCK_TOML, "rb") as f:
+            return toml.load(f).get("packages", {})
+    return {}
+
+def install(logger: logging.Logger, is_fresh: bool, workers: int) -> None:
+    with open(PACKSY_TOML, "rb") as f:
+        logger.info(f"Reading {PACKSY_TOML}")
+        data = toml.load(f)
+
+    packages = data["packages"]
+
+    logger.info(f"Found packages: {packages}")
+
+    cache_dir = determine_cache_dir()
+    logger.info(f"Using cache directory: {cache_dir}")
+
+    installed_packages = load_lockfile()
+
+    tic_total = time.perf_counter()
+
+    for package_path, package_config in packages.items():
+            if not is_fresh and package_path in installed_packages:
+                packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
+                packages[package_path]["sha"] = installed_packages[package_path]["sha"]
+                packages[package_path]["is_fresh"] = False
+            else:
+                packages[package_path]["is_fresh"] = True
+            
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(process_package, logger, package_path, package_config, cache_dir)
+            for package_path, package_config in packages.items()
+        ]
+
+        for f in as_completed(futures):
+            package_path, package_config = f.result()
+            installed_packages[package_path] = package_config
+
+
+    logger.info(f"Writing lockfile to {PACKSY_LOCK_TOML}")
+
+    installed_packages = dict(sorted(installed_packages.items()))
+
+    write_lockfile(installed_packages, PACKSY_LOCK_TOML)
+
+    logger.info(f"Updating {GITIGNORE}")
+    update_gitignore(installed_packages)
+    
+    toc_total = time.perf_counter()
+    logger.info(f"Total time: {toc_total - tic_total:0.2f} seconds")
+
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["install", "update"], help="Command to execute")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
+    parser.add_argument("--workers", type=int, default=8, help="Number of worker threads")  
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
+    logger = logging.getLogger("packsy")
+
+    try:
+        if args.command == "install":
+            install(logger, False, args.workers)
+        elif args.command == "update":
+            install(logger, True, args.workers)
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
+if __name__ == "__main__":
+    main()
