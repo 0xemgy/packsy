@@ -1,5 +1,0 @@
-[packages]
-path = "cmake/script_a"
-url = "https://example.com/script_a.git"
-ref = "v3.5.2"
-cached = false
