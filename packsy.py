@@ -25,22 +25,25 @@ def on_rmtree_exc(func, path, exc_info):
 
 
 def git_util_clone(url: str, dest: Path) -> None:   
-    subprocess.run(["git", "clone", url, str(dest)], check=True)
+    subprocess.run(["git", "clone", url, str(dest)], stdout=subprocess.DEVNULL,
+    stderr=subprocess.STDOUT, check=True)
 
 def git_util_clone_bare(url: str, dest: Path) -> None:   
-    subprocess.run(["git", "clone", "--bare", url, str(dest)], check=True)
+    subprocess.run(["git", "clone", "--bare", url, str(dest)], stdout=subprocess.DEVNULL,
+    stderr=subprocess.STDOUT, check=True)
 
 def git_util_fetch(repo_dir: Path, url: str) -> None:
-    subprocess.run(["git", "-C", str(repo_dir), "fetch", url], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "fetch", url], stdout=subprocess.DEVNULL,
+    stderr=subprocess.STDOUT, check=True)
 
 def git_util_checkout(repo_dir: Path, sha: str) -> None:
-    subprocess.run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha], stdout=subprocess.DEVNULL,
+    stderr=subprocess.STDOUT, check=True)
 
 def git_util_get_head_sha(repo_dir):
     return subprocess.check_output(
         ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
-        text=True,
-        stderr=subprocess.DEVNULL
+        text=True
     ).strip()
 
 def git_util_resolve_ref_local(repo_dir, ref):
@@ -150,28 +153,28 @@ def update_gitignore(packages):
 def remove_package(logger, package_path):
     if Path(package_path).exists():
         if Path(package_path).is_symlink():
-            logger.info(f"Removing existing symlink {package_path}")
+            logger.debug(f"Removing existing symlink {package_path}")
             Path(package_path).unlink() 
         elif Path(package_path).is_dir():
-            logger.info(f"Removing existing dir {package_path}")
+            logger.debug(f"Removing existing dir {package_path}")
             shutil.rmtree(package_path, onexc=on_rmtree_exc)
         else:
-            logger.info(f"Removing existing file {package_path}")
+            logger.debug(f"Removing existing file {package_path}")
             Path(package_path).unlink()
     
 
-def process_package(logger, package_path, package_config, cache_dir):
+def process_package(logger, package_path, package_config, cache_dir, i, N):
     tic = time.perf_counter()
 
     repo_cache_dir = determine_repo_cache_dir(cache_dir, package_config["url"])
-    logger.info(f"Checking cache for {package_path} at {repo_cache_dir}")
+    logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
 
     if not repo_cache_dir.exists():
-        logger.info(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
-        logger.info(f"Cloning {package_path} from {package_config['url']} into cache")
+        logger.debug(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
+        logger.debug(f"Cloning {package_path} from {package_config['url']} into cache")
         git_util_clone_bare(package_config["url"], repo_cache_dir)    
     elif package_config["is_fresh"]:
-        logger.info(f"Fetching updates for {package_path} from {package_config['url']} into cache")
+        logger.debug(f"Fetching updates for {package_path} from {package_config['url']} into cache")
         git_util_fetch(repo_cache_dir, package_config["url"])
 
     if package_config["is_fresh"]:
@@ -186,35 +189,35 @@ def process_package(logger, package_path, package_config, cache_dir):
         raise Exception(
             f"Could not resolve ref {package_config['ref']} for {package_path} in {repo_cache_dir}"
         )
-    logger.info(f"Resolved ref {package_config['ref']} to {resolved_ref["sha"]} for {package_path}")
+    logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref["sha"]} for {package_path}")
 
     checkout_cache_dir = repo_cache_dir / resolved_ref["sha"]
     if not checkout_cache_dir.exists():
-        logger.info(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
-        logger.info(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
+        logger.debug(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
+        logger.debug(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
         git_util_clone(repo_cache_dir, checkout_cache_dir)
         git_util_checkout(checkout_cache_dir, resolved_ref["sha"])
     else:
-        logger.info(f"Checkout cache directory for {package_path} already exists: {checkout_cache_dir}")
+        logger.debug(f"Checkout cache directory for {package_path} already exists: {checkout_cache_dir}")
     
     if package_config["symlink"]:
         if Path(package_path).exists() and Path(package_path).is_symlink() and Path(package_path).resolve() == checkout_cache_dir.resolve():
-            logger.info(f"Symlink for {package_path} already exists and is correct, skipping")
+            logger.debug(f"Symlink for {package_path} already exists and is correct, skipping")
         else:
             if Path(package_path).exists():
                 remove_package(logger, package_path)
 
-            logger.info(f"Creating symlink for {package_path} to {checkout_cache_dir}")
+            logger.debug(f"Creating symlink for {package_path} to {checkout_cache_dir}")
             Path(package_path).parent.mkdir(parents=True, exist_ok=True)
             Path(package_path).symlink_to(checkout_cache_dir, target_is_directory=True)
     else:
         if  Path(package_path).exists() and not Path(package_path).is_symlink() and git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"]:
-            logger.info(f"{package_path} already exists and is at the correct commit, skipping")
+            logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
             if Path(package_path).exists():
                 remove_package(logger, package_path)
 
-            logger.info(f"Copying {checkout_cache_dir} to {package_path}")
+            logger.debug(f"Copying {checkout_cache_dir} to {package_path}")
             shutil.copytree(str(checkout_cache_dir), str(package_path))
 
     installed_package = {
@@ -223,10 +226,9 @@ def process_package(logger, package_path, package_config, cache_dir):
         "sha": resolved_ref["sha"],
     }
 
-    logger.info(f"Installed {package_path}: {installed_package}")
     
     toc = time.perf_counter()
-    logger.info(f"Installing {package_path} from cache in {toc - tic:0.2f} seconds")
+    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] Installed {package_path} in {toc - tic:0.2f} seconds")
 
     return package_path, installed_package
 
@@ -245,47 +247,56 @@ def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> di
         for pkg_key in manifest_packages.keys():
             if fnmatch.fnmatch(pkg_key, pattern):
                 filtered[pkg_key] = manifest_packages[pkg_key]
-    if not filtered:
-        raise RuntimeError(f"No packages matched CLI patterns: {patterns}")
+    # if not filtered:
+    #     raise RuntimeError(f"No packages matched CLI patterns: {patterns}")
     return filtered
 
 def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str]) -> None:
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
-        logger.info(f"Reading {PACKSY_TOML}")
+        logger.debug(f"Reading {PACKSY_TOML}")
         data = toml.load(f)
 
     manifest_packages = data["packages"]
 
-    packages = filter_manifest_packages(manifest_packages, package_filters)
-
-    logger.info(f"Found packages: {packages}")
-
     cache_dir = determine_cache_dir()
-    logger.info(f"Using cache directory: {cache_dir}")
+    logger.debug(f"Using cache directory: {cache_dir}")
 
+    installed_packages = load_lockfile()
+
+    packages = manifest_packages
     if not is_fresh:
-        installed_packages = load_lockfile()
-    else:
-        installed_packages = {}
+        for installed_package_path, installed_package_config in installed_packages.items():
+            if installed_package_path not in packages:
+                packages[installed_package_path] = installed_package_config
+
+    packages = filter_manifest_packages(packages, package_filters)
 
     for package_path, package_config in packages.items():
-        if not is_fresh and package_path in installed_packages:
-            packages[package_path]["url"] = installed_packages[package_path]["url"]
-            packages[package_path]["ref"] = installed_packages[package_path]["ref"]
-            packages[package_path]["symlink"] = installed_packages[package_path]["symlink"]
-            packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
-            packages[package_path]["sha"] = installed_packages[package_path]["sha"]
-            packages[package_path]["is_fresh"] = False
+        if not is_fresh: 
+            if package_path in installed_packages:
+                packages[package_path]["url"] = installed_packages[package_path]["url"]
+                packages[package_path]["ref"] = installed_packages[package_path]["ref"]
+                packages[package_path]["symlink"] = installed_packages[package_path]["symlink"]
+                packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
+                packages[package_path]["sha"] = installed_packages[package_path]["sha"]
+                packages[package_path]["is_fresh"] = False
         else:
-            packages[package_path]["is_fresh"] = True
-   
+            packages[package_path]["is_fresh"] = True 
             
+    if is_fresh:
+        installed_packages_to_be_updated = filter_manifest_packages(installed_packages, package_filters)
+
+        installed_packages = {
+            k: v for k, v in installed_packages.items()
+            if k not in installed_packages_to_be_updated
+}
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(process_package, logger, package_path, package_config, cache_dir)
-            for package_path, package_config in packages.items()
+            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages))
+            for i, (package_path, package_config) in enumerate(packages.items())
         ]
 
         for f in as_completed(futures):
@@ -315,7 +326,7 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8, help="Number of worker threads")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
     logger = logging.getLogger("packsy")
 
     try:
