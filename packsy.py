@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import fnmatch
 import logging
 import os
 from pathlib import Path
@@ -9,7 +10,6 @@ import subprocess
 import sys
 import time
 import tomllib as toml
-import tqdm
 
 PACKSY_CACHE_ENV_VAR = "PACKSY_CACHE"
 PACKSY_CACHE_DEFAULT_DIR = Path.home() / ".packsy" / "cache"
@@ -174,7 +174,13 @@ def process_package(logger, package_path, package_config, cache_dir):
         logger.info(f"Fetching updates for {package_path} from {package_config['url']} into cache")
         git_util_fetch(repo_cache_dir, package_config["url"])
 
-    resolved_ref = git_util_resolve_ref_local(repo_cache_dir, package_config["ref"])
+    if package_config["is_fresh"]:
+        resolved_ref = git_util_resolve_ref_local(repo_cache_dir, package_config["ref"])
+    else:
+        resolved_ref = {
+            "ref": package_config["resolved_ref"],
+            "sha": package_config["sha"]
+        } 
 
     if not resolved_ref:
         raise Exception(
@@ -230,29 +236,51 @@ def load_lockfile():
             return toml.load(f).get("packages", {})
     return {}
 
-def install(logger: logging.Logger, is_fresh: bool, workers: int) -> None:
+def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> dict:
+    if not patterns:
+        return manifest_packages
+    
+    filtered = {}
+    for pattern in patterns:
+        for pkg_key in manifest_packages.keys():
+            if fnmatch.fnmatch(pkg_key, pattern):
+                filtered[pkg_key] = manifest_packages[pkg_key]
+    if not filtered:
+        raise RuntimeError(f"No packages matched CLI patterns: {patterns}")
+    return filtered
+
+def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str]) -> None:
+    tic_total = time.perf_counter()
+
     with open(PACKSY_TOML, "rb") as f:
         logger.info(f"Reading {PACKSY_TOML}")
         data = toml.load(f)
 
-    packages = data["packages"]
+    manifest_packages = data["packages"]
+
+    packages = filter_manifest_packages(manifest_packages, package_filters)
 
     logger.info(f"Found packages: {packages}")
 
     cache_dir = determine_cache_dir()
     logger.info(f"Using cache directory: {cache_dir}")
 
-    installed_packages = load_lockfile()
-
-    tic_total = time.perf_counter()
+    if not is_fresh:
+        installed_packages = load_lockfile()
+    else:
+        installed_packages = {}
 
     for package_path, package_config in packages.items():
-            if not is_fresh and package_path in installed_packages:
-                packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
-                packages[package_path]["sha"] = installed_packages[package_path]["sha"]
-                packages[package_path]["is_fresh"] = False
-            else:
-                packages[package_path]["is_fresh"] = True
+        if not is_fresh and package_path in installed_packages:
+            packages[package_path]["url"] = installed_packages[package_path]["url"]
+            packages[package_path]["ref"] = installed_packages[package_path]["ref"]
+            packages[package_path]["symlink"] = installed_packages[package_path]["symlink"]
+            packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
+            packages[package_path]["sha"] = installed_packages[package_path]["sha"]
+            packages[package_path]["is_fresh"] = False
+        else:
+            packages[package_path]["is_fresh"] = True
+   
             
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
@@ -282,8 +310,9 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["install", "update"], help="Command to execute")
+    parser.add_argument("package_filters", nargs="*", help="Optional package paths (supports wildcards)")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
-    parser.add_argument("--workers", type=int, default=8, help="Number of worker threads")  
+    parser.add_argument("--workers", type=int, default=8, help="Number of worker threads")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING)
@@ -291,9 +320,9 @@ def main() -> None:
 
     try:
         if args.command == "install":
-            install(logger, False, args.workers)
+            install(logger, False, args.workers, args.package_filters)
         elif args.command == "update":
-            install(logger, True, args.workers)
+            install(logger, True, args.workers, args.package_filters)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
