@@ -289,7 +289,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
     
     toc = time.perf_counter()
     package_path_fmt = f"{package_path:<{max_path_len}}"
-    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] Installed {package_path_fmt} in {toc - tic:0.2f} seconds")
+    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] {package_path_fmt}: Installed in {toc - tic:0.2f} seconds")
 
 
     return package_path, installed_package
