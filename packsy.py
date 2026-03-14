@@ -66,13 +66,6 @@ def git_util_resolve_ref_local(repo_dir, ref):
 
     return None
 
-
-def resolve_ref(remotes, name):
-    for key in remotes.keys():
-        if ref := remotes[key].get(name):
-            return ref
-    return None
-
 def determine_cache_dir():
     env = os.getenv(PACKSY_CACHE_ENV_VAR)
 
@@ -81,7 +74,7 @@ def determine_cache_dir():
     else:
         return PACKSY_CACHE_DEFAULT_DIR
 
-def determine_repo_cache_dir(cache_dir: Path, url: str) -> Path:
+def determine_repo_cache_dir_name(url: str) -> Path:
     url = url.replace(".git", "")
 
     if url.startswith("git@"):
@@ -95,15 +88,15 @@ def determine_repo_cache_dir(cache_dir: Path, url: str) -> Path:
 
     name = host + "_" + path
 
-    return cache_dir / name
+    return name
 
-def write_lockfile(packages: list, lockfile_path: Path):
+def write_lockfile(packages: dict, lockfile_path: Path):
     path_w = max(len(path) for (path, _ ) in packages.items())
     url_w = max(len(pkg["url"]) for (_, pkg) in packages.items())
-    ref_w = max(len(pkg["ref"]) for (__import__, pkg) in packages.items())
+    ref_w = max(len(pkg["ref"]) for (_, pkg) in packages.items())
     symlink_w = len("false")
-    resolved_w = max(len(pkg["resolved_ref"]) for (__import__, pkg) in packages.items())
-    sha_w = max(len(pkg["sha"]) for (__import__, pkg) in packages.items())
+    resolved_w = max(len(pkg["resolved_ref"]) for (_, pkg) in packages.items())
+    sha_w = max(len(pkg["sha"]) for (_, pkg) in packages.items())
 
     with open(lockfile_path, "w") as f:
         f.write("# Packsy lock-file (auto-generated, do not edit)\n")
@@ -131,7 +124,7 @@ def update_gitignore(packages):
     paths = [path.rstrip("/") for (path, _) in packages.items()]
     new_block = "\n".join([GITIGNORE_START_SENTINEL, *paths, GITIGNORE_END_SENTINEL]) + "\n"
 
-    if not os.path.exists(GITIGNORE):
+    if not Path.exists(GITIGNORE):
         with open(GITIGNORE, "w") as f:
             f.write(new_block)
     else:
@@ -151,7 +144,7 @@ def update_gitignore(packages):
             f.write(content)
 
 def remove_package(logger, package_path):
-    if Path(package_path).exists():
+    if os.path.lexists(package_path):
         if Path(package_path).is_symlink():
             logger.debug(f"Removing existing symlink {package_path}")
             Path(package_path).unlink() 
@@ -166,7 +159,8 @@ def remove_package(logger, package_path):
 def process_package(logger, package_path, package_config, cache_dir, i, N):
     tic = time.perf_counter()
 
-    repo_cache_dir = determine_repo_cache_dir(cache_dir, package_config["url"])
+    repo_cache_dir_name = determine_repo_cache_dir_name(package_config["url"])
+    repo_cache_dir = cache_dir / "bare_clones" / repo_cache_dir_name
     logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
 
     if not repo_cache_dir.exists():
@@ -189,9 +183,9 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
         raise Exception(
             f"Could not resolve ref {package_config['ref']} for {package_path} in {repo_cache_dir}"
         )
-    logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref["sha"]} for {package_path}")
+    logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref['sha']} for {package_path}")
 
-    checkout_cache_dir = repo_cache_dir / resolved_ref["sha"]
+    checkout_cache_dir = cache_dir / "checkouts" / repo_cache_dir_name / resolved_ref["sha"]
     if not checkout_cache_dir.exists():
         logger.debug(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
         logger.debug(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
@@ -204,7 +198,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
         if Path(package_path).exists() and Path(package_path).is_symlink() and Path(package_path).resolve() == checkout_cache_dir.resolve():
             logger.debug(f"Symlink for {package_path} already exists and is correct, skipping")
         else:
-            if Path(package_path).exists():
+            if os.path.lexists(package_path):
                 remove_package(logger, package_path)
 
             logger.debug(f"Creating symlink for {package_path} to {checkout_cache_dir}")
@@ -214,7 +208,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
         if  Path(package_path).exists() and not Path(package_path).is_symlink() and git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"]:
             logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
-            if Path(package_path).exists():
+            if Path(package_path).exists() or Path(package_path).is_symlink():
                 remove_package(logger, package_path)
 
             logger.debug(f"Copying {checkout_cache_dir} to {package_path}")
@@ -233,7 +227,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
     return package_path, installed_package
 
 def load_lockfile():
-    if os.path.exists(PACKSY_LOCK_TOML):
+    if Path.exists(PACKSY_LOCK_TOML):
         with open(PACKSY_LOCK_TOML, "rb") as f:
             return toml.load(f).get("packages", {})
     return {}
@@ -282,6 +276,8 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
                 packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
                 packages[package_path]["sha"] = installed_packages[package_path]["sha"]
                 packages[package_path]["is_fresh"] = False
+            else:
+                packages[package_path]["is_fresh"] = True
         else:
             packages[package_path]["is_fresh"] = True 
             
@@ -323,7 +319,7 @@ def main() -> None:
     parser.add_argument("command", choices=["install", "update"], help="Command to execute")
     parser.add_argument("package_filters", nargs="*", help="Optional package paths (supports wildcards)")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
-    parser.add_argument("--workers", type=int, default=8, help="Number of worker threads")
+    parser.add_argument("--workers", type=int, default=os.cpu_count(),help="Number of worker threads")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
