@@ -188,7 +188,7 @@ def remove_path_forced(logger, path):
             Path(path).unlink()
     
 
-def process_package(logger, package_path, package_config, cache_dir, i, N):
+def process_package(logger, package_path, package_config, cache_dir, i, N, max_path_len):
     tic = time.perf_counter()
 
     repo_cache_dir_name = determine_repo_cache_dir_name(package_config["url"])
@@ -288,7 +288,9 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
 
     
     toc = time.perf_counter()
-    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] Installed {package_path} in {toc - tic:0.2f} seconds")
+    package_path_fmt = f"{package_path:<{max_path_len}}"
+    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] Installed {package_path_fmt} in {toc - tic:0.2f} seconds")
+
 
     return package_path, installed_package
 
@@ -313,13 +315,13 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
-        logger.debug(f"Reading {PACKSY_TOML}")
+        logger.info(f"Reading {PACKSY_TOML}")
         data = toml.load(f)
 
     manifest_packages = data["packages"]
 
     cache_dir = determine_cache_dir()
-    logger.debug(f"Using cache directory: {cache_dir}")
+    logger.info(f"Using cache directory: {cache_dir}")
 
     installed_packages = load_lockfile()
 
@@ -351,11 +353,15 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
         installed_packages = {
             k: v for k, v in installed_packages.items()
             if k not in installed_packages_to_be_updated
-}
+    }
+
+    logger.info(f"Installing {len(packages)} packages with {workers} workers")
+
+    max_path_len    = max(len(p) for p in packages.keys())
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages))
+            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages), max_path_len)
             for i, (package_path, package_config) in enumerate(packages.items())
         ]
 
@@ -389,8 +395,10 @@ def main() -> None:
 
     try:
         if args.command == "install":
+            logger.info("Running install")
             install(logger, False, args.workers, args.package_filters)
         elif args.command == "update":
+            logger.info("Running update")
             install(logger, True, args.workers, args.package_filters)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
