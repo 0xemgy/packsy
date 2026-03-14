@@ -24,21 +24,28 @@ def on_rmtree_exc(func, path, exc_info):
     os.unlink(path)
 
 
+def git_run(cmd, retries=5):
+    for i in range(retries + 1):
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, check=True)
+            return
+        except subprocess.CalledProcessError:
+            if i == retries:
+                raise
+            time.sleep(1)
+
+
 def git_util_clone(url: str, dest: Path) -> None:   
-    subprocess.run(["git", "clone", url, str(dest)], stdout=subprocess.DEVNULL,
-    stderr=subprocess.STDOUT, check=True)
+    git_run(["git", "clone", url, str(dest)])
 
 def git_util_clone_bare(url: str, dest: Path) -> None:   
-    subprocess.run(["git", "clone", "--bare", url, str(dest)], stdout=subprocess.DEVNULL,
-    stderr=subprocess.STDOUT, check=True)
+    git_run(["git", "clone", "--bare", url, str(dest)])
 
 def git_util_fetch(repo_dir: Path, url: str) -> None:
-    subprocess.run(["git", "-C", str(repo_dir), "fetch", url], stdout=subprocess.DEVNULL,
-    stderr=subprocess.STDOUT, check=True)
+    git_run(["git", "-C", str(repo_dir), "fetch", "--prune", url])
 
 def git_util_checkout(repo_dir: Path, sha: str) -> None:
-    subprocess.run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha], stdout=subprocess.DEVNULL,
-    stderr=subprocess.STDOUT, check=True)
+    git_run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha])
 
 def git_util_get_head_sha(repo_dir):
     return subprocess.check_output(
@@ -168,17 +175,17 @@ def update_gitignore(packages):
         with open(GITIGNORE, "w") as f:
             f.write(content)
 
-def remove_package(logger, package_path):
-    if os.path.lexists(package_path):
-        if Path(package_path).is_symlink():
-            logger.debug(f"Removing existing symlink {package_path}")
-            Path(package_path).unlink() 
-        elif Path(package_path).is_dir():
-            logger.debug(f"Removing existing dir {package_path}")
-            shutil.rmtree(package_path, onexc=on_rmtree_exc)
+def remove_path_forced(logger, path):
+    if os.path.lexists(path):
+        if Path(path).is_symlink():
+            logger.debug(f"Removing existing symlink {path}")
+            Path(path).unlink() 
+        elif Path(path).is_dir():
+            logger.debug(f"Removing existing dir {path}")
+            shutil.rmtree(path, onexc=on_rmtree_exc)
         else:
-            logger.debug(f"Removing existing file {package_path}")
-            Path(package_path).unlink()
+            logger.debug(f"Removing existing file {path}")
+            Path(path).unlink()
     
 
 def process_package(logger, package_path, package_config, cache_dir, i, N):
@@ -190,7 +197,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
 
     if repo_cache_dir.exists() and not git_repo_is_valid(repo_cache_dir):
         logger.debug(f"Cached bare repo invalid, removing {repo_cache_dir}")
-        shutil.rmtree(repo_cache_dir, ignore_errors=True)
+        remove_path_forced(logger, repo_cache_dir)
 
     if not repo_cache_dir.exists():
         logger.debug(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
@@ -206,7 +213,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
 
         if repo_cache_dir.exists():
             logger.debug(f"Removing existing cache directory {repo_cache_dir}")
-            shutil.rmtree(repo_cache_dir, ignore_errors=True)
+            remove_path_forced(logger, repo_cache_dir)
 
         tmp.rename(repo_cache_dir)    
     elif package_config["is_fresh"]:
@@ -231,7 +238,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
 
     if checkout_cache_dir.exists() and not git_checkout_is_valid(checkout_cache_dir):
         logger.debug(f"Cached checkout invalid, removing {checkout_cache_dir}")
-        shutil.rmtree(checkout_cache_dir, ignore_errors=True)
+        remove_path_forced(logger, checkout_cache_dir)
 
     if not checkout_cache_dir.exists():
         logger.debug(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
@@ -247,7 +254,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
 
         if checkout_cache_dir.exists():
             logger.debug(f"Removing existing checkout cache directory {checkout_cache_dir}")
-            shutil.rmtree(checkout_cache_dir, ignore_errors=True)
+            remove_path_forced(logger, checkout_cache_dir)
 
         tmp.rename(checkout_cache_dir)
     else:
@@ -258,7 +265,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
             logger.debug(f"Symlink for {package_path} already exists and is correct, skipping")
         else:
             if os.path.lexists(package_path):
-                remove_package(logger, package_path)
+                remove_path_forced(logger, package_path)
 
             logger.debug(f"Creating symlink for {package_path} to {checkout_cache_dir}")
             Path(package_path).parent.mkdir(parents=True, exist_ok=True)
@@ -268,7 +275,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
             logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
             if Path(package_path).exists() or Path(package_path).is_symlink():
-                remove_package(logger, package_path)
+                remove_path_forced(logger, package_path)
 
             logger.debug(f"Copying {checkout_cache_dir} to {package_path}")
             shutil.copytree(str(checkout_cache_dir), str(package_path))
@@ -389,5 +396,6 @@ def main() -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
+
 if __name__ == "__main__":
     main()
