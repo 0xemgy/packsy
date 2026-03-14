@@ -66,6 +66,31 @@ def git_util_resolve_ref_local(repo_dir, ref):
 
     return None
 
+
+def git_repo_is_valid(repo_dir: Path):
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--git-dir"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def git_checkout_is_valid(repo_dir: Path):
+    try:
+        subprocess.check_output(
+            ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL
+        )
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
 def determine_cache_dir():
     env = os.getenv(PACKSY_CACHE_ENV_VAR)
 
@@ -163,10 +188,27 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
     repo_cache_dir = cache_dir / "bare_clones" / repo_cache_dir_name
     logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
 
+    if repo_cache_dir.exists() and not git_repo_is_valid(repo_cache_dir):
+        logger.debug(f"Cached bare repo invalid, removing {repo_cache_dir}")
+        shutil.rmtree(repo_cache_dir, ignore_errors=True)
+
     if not repo_cache_dir.exists():
         logger.debug(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
         logger.debug(f"Cloning {package_path} from {package_config['url']} into cache")
-        git_util_clone_bare(package_config["url"], repo_cache_dir)    
+        
+        tmp = repo_cache_dir.parent / (repo_cache_dir.name + ".tmp")
+        
+        if tmp.exists():
+            logger.debug(f"Removing existing temporary directory {tmp}")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        git_util_clone_bare(package_config["url"], tmp)
+
+        if repo_cache_dir.exists():
+            logger.debug(f"Removing existing cache directory {repo_cache_dir}")
+            shutil.rmtree(repo_cache_dir, ignore_errors=True)
+
+        tmp.rename(repo_cache_dir)    
     elif package_config["is_fresh"]:
         logger.debug(f"Fetching updates for {package_path} from {package_config['url']} into cache")
         git_util_fetch(repo_cache_dir, package_config["url"])
@@ -185,12 +227,29 @@ def process_package(logger, package_path, package_config, cache_dir, i, N):
         )
     logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref['sha']} for {package_path}")
 
-    checkout_cache_dir = cache_dir / "checkouts" / repo_cache_dir_name / resolved_ref["sha"]
+    checkout_cache_dir = cache_dir / "checkouts" / repo_cache_dir_name / resolved_ref["sha"][:8]
+
+    if checkout_cache_dir.exists() and not git_checkout_is_valid(checkout_cache_dir):
+        logger.debug(f"Cached checkout invalid, removing {checkout_cache_dir}")
+        shutil.rmtree(checkout_cache_dir, ignore_errors=True)
+
     if not checkout_cache_dir.exists():
         logger.debug(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
         logger.debug(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
-        git_util_clone(repo_cache_dir, checkout_cache_dir)
-        git_util_checkout(checkout_cache_dir, resolved_ref["sha"])
+       
+        tmp = checkout_cache_dir.parent / (checkout_cache_dir.name + ".tmp")
+        if tmp.exists():
+            logger.debug(f"Removing existing temporary directory {tmp}")
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        git_util_clone(repo_cache_dir, tmp)
+        git_util_checkout(tmp, resolved_ref["sha"])
+
+        if checkout_cache_dir.exists():
+            logger.debug(f"Removing existing checkout cache directory {checkout_cache_dir}")
+            shutil.rmtree(checkout_cache_dir, ignore_errors=True)
+
+        tmp.rename(checkout_cache_dir)
     else:
         logger.debug(f"Checkout cache directory for {package_path} already exists: {checkout_cache_dir}")
     
@@ -241,8 +300,6 @@ def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> di
         for pkg_key in manifest_packages.keys():
             if fnmatch.fnmatch(pkg_key, pattern):
                 filtered[pkg_key] = manifest_packages[pkg_key]
-    # if not filtered:
-    #     raise RuntimeError(f"No packages matched CLI patterns: {patterns}")
     return filtered
 
 def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str]) -> None:
@@ -312,8 +369,6 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     toc_total = time.perf_counter()
     logger.info(f"Total time: {toc_total - tic_total:0.2f} seconds")
 
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["install", "update"], help="Command to execute")
@@ -334,6 +389,5 @@ def main() -> None:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
-
 if __name__ == "__main__":
     main()
