@@ -84,13 +84,47 @@ def git_clone_with_progress(cmd, pkg_index):
             "Receiving objects",
             "Resolving deltas",
             "Updating files",
-            "Filtering content",
+            "Filtering content"
         ]
+
+        max_stage_len = max(len(l) for l in stages)
 
         for stage in stages:
             if line.startswith(stage):
-                text = line.replace(":", "", 1)
-                status_queue.put((pkg_index, text))
+                try:
+                    rest = line.split(":", 1)[1].strip()
+
+                    percent = ""
+                    counts = ""
+                    size = ""
+                    speed = ""
+
+                    if "%" in rest:
+                        percent = rest.split("%")[0].split()[-1] + "%"
+
+                    if "(" in rest and ")" in rest:
+                        counts = rest.split("(")[1].split(")")[0]
+
+                    if "," in rest:
+                        parts = [p.strip() for p in rest.split(",")]
+
+                        if len(parts) >= 2 and "iB" in parts[1]:
+                            size, speed = parts[1].split('|')
+                            size = size.strip()
+                            speed = speed.strip()
+
+                        counts_fmt = f"({counts})" if counts else ""
+
+                        size_fmt = f"{size:<12}" if size else " " * 12
+                        speed_fmt = f"{speed:<12}" if speed else ""
+
+                    text = f"{stage:<{max_stage_len}} {percent:>4} {counts_fmt:<15} {size_fmt} {speed_fmt}"
+
+                    status_queue.put((pkg_index, text))
+
+                except Exception:
+                    status_queue.put((pkg_index, line))
+
                 break
 
     rc = p.wait()
@@ -262,13 +296,18 @@ def remove_path_forced(logger, path):
             Path(path).unlink()
     
 
-def process_package(logger, package_path, package_config, cache_dir, i, N, max_path_len):
+def process_package(logger, package_path, package_config, cache_dir, i, N, max_path_len, force=False):
     tic = time.perf_counter()
 
     status_queue.put((i, "processing"))
 
     repo_cache_dir_name = determine_repo_cache_dir_name(package_config["url"])
     repo_cache_dir = cache_dir / "bare_clones" / repo_cache_dir_name
+
+    if force and repo_cache_dir.exists():
+        logger.debug(f"--force removing cache repo {repo_cache_dir}")
+        remove_path_forced(logger, repo_cache_dir)
+
     logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
 
     if repo_cache_dir.exists() and not git_repo_is_valid(repo_cache_dir):
@@ -313,6 +352,10 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
     logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref['sha']} for {package_path}")
 
     checkout_cache_dir = cache_dir / "checkouts" / repo_cache_dir_name / resolved_ref["sha"][:8]
+
+    if force and checkout_cache_dir.exists():
+        logger.debug(f"--force removing checkout cache {checkout_cache_dir}")
+        remove_path_forced(logger, checkout_cache_dir)
 
     if checkout_cache_dir.exists() and not git_checkout_is_valid(checkout_cache_dir):
         logger.debug(f"Cached checkout invalid, removing {checkout_cache_dir}")
@@ -390,7 +433,7 @@ def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> di
                 filtered[pkg_key] = manifest_packages[pkg_key]
     return filtered
 
-def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str]) -> None:
+def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str], force: bool=False) -> None:
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
@@ -444,7 +487,7 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages), max_path_len)
+            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages), max_path_len, force)
             for i, (package_path, package_config) in enumerate(packages.items())
         ]
 
@@ -471,6 +514,7 @@ def main() -> None:
     parser.add_argument("package_filters", nargs="*", help="Optional package paths (supports wildcards)")
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument("--workers", type=int, default=os.cpu_count(),help="Number of worker threads")
+    parser.add_argument("--force", action="store_true", help="Force re-clone and ignore cache")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(message)s")
@@ -479,10 +523,10 @@ def main() -> None:
     try:
         if args.command == "install":
             logger.info("Running packsy install")
-            install(logger, False, args.workers, args.package_filters)
+            install(logger, False, args.workers, args.package_filters, args.force)
         elif args.command == "update":
             logger.info("Running packsy update")
-            install(logger, True, args.workers, args.package_filters)
+            install(logger, True, args.workers, args.package_filters, args.force)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
