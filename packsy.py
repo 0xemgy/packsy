@@ -35,6 +35,10 @@ def printer_thread(packages, max_path_len):
 
     while True:
         i, text = status_queue.get()
+
+        if states[i] == text:
+            continue
+
         states[i] = text
 
         pkg = packages[i]
@@ -64,11 +68,52 @@ def git_run(cmd, retries=5):
             time.sleep(1)
 
 
-def git_util_clone(url: str, dest: Path) -> None:   
-    git_run(["git", "clone", url, str(dest)])
+def git_clone_with_progress(cmd, pkg_index):
+    p = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1
+    )
 
-def git_util_clone_bare(url: str, dest: Path) -> None:   
-    git_run(["git", "clone", "--bare", url, str(dest)])
+    for line in p.stderr:
+        line = line.strip()
+
+        stages = [
+            "Receiving objects",
+            "Resolving deltas",
+            "Updating files",
+            "Filtering content",
+        ]
+
+        for stage in stages:
+            if line.startswith(stage):
+                text = line.replace(":", "", 1)
+                status_queue.put((pkg_index, text))
+                break
+
+    rc = p.wait()
+
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def git_util_clone(url: str, dest: Path, pkg_index=None) -> None:   
+    cmd = ["git", "clone", "--progress", str(url), str(dest)]
+
+    if pkg_index is None:
+        git_run(cmd)
+    else:
+        git_clone_with_progress(cmd, pkg_index)
+
+def git_util_clone_bare(url: str, dest: Path, pkg_index=None) -> None:   
+    cmd = ["git", "clone", "--progress", "--bare", url, str(dest)]
+
+    if pkg_index is None:
+        git_run(cmd)
+    else:
+        git_clone_with_progress(cmd, pkg_index)
 
 def git_util_fetch(repo_dir: Path, url: str) -> None:
     git_run(["git", "-C", str(repo_dir), "fetch", "--prune", url])
@@ -241,7 +286,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
             logger.debug(f"Removing existing temporary directory {tmp}")
             shutil.rmtree(tmp, ignore_errors=True)
 
-        git_util_clone_bare(package_config["url"], tmp)
+        git_util_clone_bare(package_config["url"], tmp, i)
 
         if repo_cache_dir.exists():
             logger.debug(f"Removing existing cache directory {repo_cache_dir}")
@@ -283,7 +328,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
             logger.debug(f"Removing existing temporary directory {tmp}")
             shutil.rmtree(tmp, ignore_errors=True)
 
-        git_util_clone(repo_cache_dir, tmp)
+        git_util_clone(repo_cache_dir, tmp, i)
         git_util_checkout(tmp, resolved_ref["sha"])
 
         if checkout_cache_dir.exists():
