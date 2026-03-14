@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 import tomllib as toml
+import queue
+import threading
 
 PACKSY_CACHE_ENV_VAR = "PACKSY_CACHE"
 PACKSY_CACHE_DEFAULT_DIR = Path.home() / ".packsy" / "cache"
@@ -18,6 +20,33 @@ PACKSY_LOCK_TOML = "packsy_lock.toml"
 GITIGNORE = ".gitignore"
 GITIGNORE_START_SENTINEL = "# packsy start (auto-generated, do not edit)"
 GITIGNORE_END_SENTINEL = "# packsy end (auto-generated, do not edit)"
+
+status_queue = queue.Queue()
+
+def printer_thread(packages, max_path_len):
+    N = len(packages)
+    states = ["pending"] * N
+
+    for i, pkg in enumerate(packages):
+        pkg_fmt = f"{pkg:<{max_path_len}}"
+        print(f"[{i+1:0{len(str(N))}d}/{N}] {pkg_fmt}: pending")
+
+    sys.stdout.flush()
+
+    while True:
+        i, text = status_queue.get()
+        states[i] = text
+
+        pkg = packages[i]
+        pkg_fmt = f"{pkg:<{max_path_len}}"
+
+        move_up = N - i
+        sys.stdout.write(f"\033[{move_up}A")
+        sys.stdout.write("\r")
+        sys.stdout.write("\033[2K")
+        sys.stdout.write(f"[{i+1:0{len(str(N))}d}/{N}] {pkg_fmt}: {text}\n")
+        sys.stdout.write(f"\033[{move_up-1}B")
+        sys.stdout.flush()
 
 def on_rmtree_exc(func, path, exc_info):
     os.chmod(path, stat.S_IWRITE)
@@ -191,6 +220,8 @@ def remove_path_forced(logger, path):
 def process_package(logger, package_path, package_config, cache_dir, i, N, max_path_len):
     tic = time.perf_counter()
 
+    status_queue.put((i, "processing"))
+
     repo_cache_dir_name = determine_repo_cache_dir_name(package_config["url"])
     repo_cache_dir = cache_dir / "bare_clones" / repo_cache_dir_name
     logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
@@ -200,6 +231,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         remove_path_forced(logger, repo_cache_dir)
 
     if not repo_cache_dir.exists():
+        status_queue.put((i, "cloning"))
         logger.debug(f"Cache directory for {package_path} does not exist: {repo_cache_dir}")
         logger.debug(f"Cloning {package_path} from {package_config['url']} into cache")
         
@@ -217,6 +249,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
         tmp.rename(repo_cache_dir)    
     elif package_config["is_fresh"]:
+        status_queue.put((i, "fetching"))
         logger.debug(f"Fetching updates for {package_path} from {package_config['url']} into cache")
         git_util_fetch(repo_cache_dir, package_config["url"])
 
@@ -241,6 +274,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         remove_path_forced(logger, checkout_cache_dir)
 
     if not checkout_cache_dir.exists():
+        status_queue.put((i, "checkout"))
         logger.debug(f"Checkout cache directory for {package_path} does not exist: {checkout_cache_dir}")
         logger.debug(f"Checking out {package_path} at {resolved_ref['sha']} into cache")
        
@@ -261,6 +295,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         logger.debug(f"Checkout cache directory for {package_path} already exists: {checkout_cache_dir}")
     
     if package_config["symlink"]:
+        status_queue.put((i, "symlink"))
         if Path(package_path).exists() and Path(package_path).is_symlink() and Path(package_path).resolve() == checkout_cache_dir.resolve():
             logger.debug(f"Symlink for {package_path} already exists and is correct, skipping")
         else:
@@ -271,6 +306,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
             Path(package_path).parent.mkdir(parents=True, exist_ok=True)
             Path(package_path).symlink_to(checkout_cache_dir, target_is_directory=True)
     else:
+        status_queue.put((i, "copying"))
         if  Path(package_path).exists() and not Path(package_path).is_symlink() and git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"]:
             logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
@@ -288,9 +324,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
     
     toc = time.perf_counter()
-    package_path_fmt = f"{package_path:<{max_path_len}}"
-    logger.info(f"[{i+1:0{len(str(N))}d}/{N}] {package_path_fmt}: Installed in {toc - tic:0.2f} seconds")
-
+    status_queue.put((i, f"done ({toc - tic:0.2f}s)"))
 
     return package_path, installed_package
 
@@ -315,7 +349,7 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
-        logger.info(f"Reading {PACKSY_TOML}")
+        logger.info(f"Reading project manifest {Path(PACKSY_TOML).resolve()}")
         data = toml.load(f)
 
     manifest_packages = data["packages"]
@@ -358,6 +392,10 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     logger.info(f"Installing {len(packages)} packages with {workers} workers")
 
     max_path_len    = max(len(p) for p in packages.keys())
+    package_list = list(packages.keys())
+
+    printer = threading.Thread(target=printer_thread, args=(package_list, max_path_len), daemon=True)
+    printer.start()
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
@@ -370,13 +408,13 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
             installed_packages[package_path] = package_config
 
 
-    logger.info(f"Writing lockfile to {PACKSY_LOCK_TOML}")
+    logger.info(f"Writing lockfile to {Path(PACKSY_LOCK_TOML).resolve()}")
 
     installed_packages = dict(sorted(installed_packages.items()))
 
     write_lockfile(installed_packages, PACKSY_LOCK_TOML)
 
-    logger.info(f"Updating {GITIGNORE}")
+    logger.info(f"Updating {Path(GITIGNORE).resolve()}")
     update_gitignore(installed_packages)
     
     toc_total = time.perf_counter()
@@ -390,15 +428,15 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=os.cpu_count(),help="Number of worker threads")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(message)s")
     logger = logging.getLogger("packsy")
 
     try:
         if args.command == "install":
-            logger.info("Running install")
+            logger.info("Running packsy install")
             install(logger, False, args.workers, args.package_filters)
         elif args.command == "update":
-            logger.info("Running update")
+            logger.info("Running packsy update")
             install(logger, True, args.workers, args.package_filters)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
