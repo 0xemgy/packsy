@@ -126,19 +126,23 @@ def git_util_clone(url: str, dest: Path, pkg_index=None) -> None:
     else:
         git_clone_with_progress(cmd, pkg_index)
 
-def git_util_clone_bare(url: str, dest: Path, pkg_index=None) -> None:   
-    cmd = ["git", "clone", "--progress", "--bare", url, str(dest)]
-
-    if pkg_index is None:
-        git_run(cmd)
-    else:
-        git_clone_with_progress(cmd, pkg_index)
-
 def git_util_fetch(repo_dir: Path, url: str) -> None:
     git_run(["git", "-C", str(repo_dir), "fetch", "--prune", url])
 
-def git_util_checkout(repo_dir: Path, sha: str) -> None:
-    git_run(["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha])
+def git_util_checkout(repo_dir: Path, sha: str, pkg_index=None) -> bool:
+    cmd = ["git", "-C", str(repo_dir), "-c", "advice.detachedHead=false", "checkout", sha]
+    if pkg_index is None:
+        git_run(cmd)
+    else:
+        return git_clone_with_progress(cmd, pkg_index)
+
+def git_util_lfs_pull(repo_dir: Path, pkg_index=None):
+    cmd = ["git", "-C", str(repo_dir), "lfs", "pull"]
+    if pkg_index is None:
+        git_run(cmd)
+        return True
+    else:
+        git_clone_with_progress(cmd, pkg_index)
 
 def git_util_get_head_sha(repo_dir):
     return subprocess.check_output(
@@ -287,7 +291,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
     status_queue.put((i, "processing"))
 
     repo_cache_dir_name = determine_repo_cache_dir_name(package_config["url"])
-    repo_cache_dir = cache_dir / "bare_clones" / repo_cache_dir_name
+    repo_cache_dir = cache_dir / "repos" / repo_cache_dir_name
 
     if force and repo_cache_dir.exists():
         logger.debug(f"--force removing cache repo {repo_cache_dir}")
@@ -309,8 +313,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         if tmp.exists():
             logger.debug(f"Removing existing temporary directory {tmp}")
             remove_path_forced(logger, tmp)
-
-        git_util_clone_bare(package_config["url"], tmp, i)
+        git_util_clone(package_config["url"], tmp, i)
 
         if repo_cache_dir.exists():
             logger.debug(f"Removing existing cache directory {repo_cache_dir}")
@@ -358,6 +361,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
         git_util_clone(repo_cache_dir, tmp, i)
         git_util_checkout(tmp, resolved_ref["sha"])
+        git_util_lfs_pull(tmp, i)
 
         if checkout_cache_dir.exists():
             logger.debug(f"Removing existing checkout cache directory {checkout_cache_dir}")
