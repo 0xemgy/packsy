@@ -287,8 +287,16 @@ def remove_path_forced(path):
             Path(path).unlink()
     
 
-def process_package(package_path, package_config, cache_dir, i, N, max_path_len, force=False):
+def process_package(package_path, package_config, cache_dir, i, force=False):
     tic = time.perf_counter()
+
+    if package_config.get("to_delete"):
+        status_queue.put((i, "deleting"))
+        if Path(package_path).exists() or Path(package_path).is_symlink():
+            remove_path_forced(package_path)
+        toc = time.perf_counter()
+        status_queue.put((i, f"deleted ({toc - tic:0.2f}s)"))
+        return package_path, None  # None indicates it's gone from installed_packages
 
     status_queue.put((i, "processing"))
 
@@ -321,25 +329,34 @@ def process_package(package_path, package_config, cache_dir, i, N, max_path_len,
             logger.debug(f"Removing existing cache directory {repo_cache_dir}")
             remove_path_forced(repo_cache_dir)
 
-        tmp.rename(repo_cache_dir)    
-    elif package_config["is_fresh"]:
+        tmp.rename(repo_cache_dir)
+
+    if package_config["sha"] is None:
         status_queue.put((i, "fetching"))
-        logger.debug(f"Fetching updates for {package_path} from {package_config['url']} into cache")
+        logger.debug(
+            f"Fetching updates for {package_path} from {package_config['url']} into cache"
+        )
+
         git_util_fetch(repo_cache_dir, package_config["url"])
 
-    if package_config["is_fresh"]:
         resolved_ref = git_util_resolve_ref_local(repo_cache_dir, package_config["ref"])
+
+        if not resolved_ref:
+            raise Exception(
+                f"Could not resolve ref {package_config['ref']} for {package_path} in {repo_cache_dir}"
+            )
+
+        package_config["resolved_ref"] = resolved_ref["ref"]
+        package_config["sha"] = resolved_ref["sha"]
     else:
         resolved_ref = {
             "ref": package_config["resolved_ref"],
             "sha": package_config["sha"]
-        } 
+        }
 
-    if not resolved_ref:
-        raise Exception(
-            f"Could not resolve ref {package_config['ref']} for {package_path} in {repo_cache_dir}"
-        )
-    logger.debug(f"Resolved ref {package_config['ref']} to {resolved_ref['sha']} for {package_path}")
+    logger.debug(
+        f"Resolved ref {package_config['ref']} to {resolved_ref['sha']} for {package_path}"
+    )
 
     checkout_cache_dir = cache_dir / "checkouts" / repo_cache_dir_name / resolved_ref["sha"][:8]
 
@@ -424,66 +441,77 @@ def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> di
                 filtered[pkg_key] = manifest_packages[pkg_key]
     return filtered
 
-def install(is_fresh: bool, is_force: bool, n_workers: int, package_filters: list[str]) -> None:
-    tic_total = time.perf_counter()
+def load_manifest():
+    logger.info(f"Project manifest {Path(PACKSY_TOML).resolve()}")
 
     with open(PACKSY_TOML, "rb") as f:
-        logger.info(f"Project manifest {Path(PACKSY_TOML).resolve()}")
         data = toml.load(f)
 
-    manifest_packages = data["packages"]
+    return data["packages"]
 
-    cache_dir = determine_cache_dir()
-    logger.info(f"Cache: {cache_dir}")
+def resolve_packages(manifest, lockfile, filters, is_update):
 
-    installed_packages = load_lockfile()
+    if is_update:
+        merged = dict(manifest)
+    else:
+        merged = {**lockfile, **manifest}
 
-    packages = manifest_packages
-    if not is_fresh:
-        for installed_package_path, installed_package_config in installed_packages.items():
-            if installed_package_path not in packages:
-                packages[installed_package_path] = installed_package_config
+    merged = filter_manifest_packages(merged, filters)
 
-    packages = filter_manifest_packages(packages, package_filters)
+    plan = {}
 
-    for package_path, package_config in packages.items():
-        if not is_fresh: 
-            if package_path in installed_packages:
-                packages[package_path]["url"] = installed_packages[package_path]["url"]
-                packages[package_path]["ref"] = installed_packages[package_path]["ref"]
-                packages[package_path]["symlink"] = installed_packages[package_path]["symlink"]
-                packages[package_path]["resolved_ref"] = installed_packages[package_path]["resolved_ref"]
-                packages[package_path]["sha"] = installed_packages[package_path]["sha"]
-                packages[package_path]["is_fresh"] = False
-            else:
-                packages[package_path]["is_fresh"] = True
+    for path, cfg in merged.items():
+
+        prev = lockfile.get(path)
+
+        if prev and not is_update:
+            plan[path] = dict(prev)
         else:
-            packages[package_path]["is_fresh"] = True 
-            
-    if is_fresh:
-        installed_packages_to_be_updated = filter_manifest_packages(installed_packages, package_filters)
+            plan[path] = {
+                "url": cfg["url"],
+                "ref": cfg["ref"],
+                "symlink": cfg["symlink"],
+                "resolved_ref": None,
+                "sha": None,
+            }
 
-        installed_packages = {
-            k: v for k, v in installed_packages.items()
-            if k not in installed_packages_to_be_updated
-    }
+    return plan
+    
+def run_package_installers(packages, installed_packages, cache_dir, n_workers, force):
 
-    max_path_len    = max(len(p) for p in packages.keys())
-    package_list = list(packages.keys())
+    max_path_len = max(len(p) for p in packages)
+    package_list = list(packages)
 
-    printer = threading.Thread(target=printer_thread, args=(package_list, max_path_len), daemon=True)
+    printer = threading.Thread(
+        target=printer_thread,
+        args=(package_list, max_path_len),
+        daemon=True
+    )
     printer.start()
 
     with ThreadPoolExecutor(max_workers=n_workers) as executor:
+
         futures = [
-            executor.submit(process_package, package_path, package_config, cache_dir, i, len(packages), max_path_len, is_force)
-            for i, (package_path, package_config) in enumerate(packages.items())
+            executor.submit(
+                process_package,
+                path,
+                config,
+                cache_dir,
+                i,
+                force
+            )
+            for i, (path, config) in enumerate(packages.items())
         ]
 
         for f in as_completed(futures):
-            package_path, package_config = f.result()
-            installed_packages[package_path] = package_config
+            path, config = f.result()
+            if config is not None:
+                installed_packages[path] = config
+            else:
+                # Deleted packages should not be in the lockfile
+                installed_packages.pop(path, None)
 
+def finalize_install(installed_packages):
 
     logger.info(f"Lockfile: {Path(PACKSY_LOCK_TOML).resolve()}")
 
@@ -493,9 +521,56 @@ def install(is_fresh: bool, is_force: bool, n_workers: int, package_filters: lis
 
     logger.info(f"gitignore: {Path(GITIGNORE).resolve()}")
     update_gitignore(installed_packages)
-    
-    toc_total = time.perf_counter()
-    logger.info(f"Total time: {toc_total - tic_total:0.2f} seconds")
+
+def install(is_update: bool, is_force: bool, n_workers: int, package_filters: list[str]) -> None:
+    tic_total = time.perf_counter()
+
+    manifest_packages = load_manifest()
+    cache_dir = determine_cache_dir()
+    installed_packages = load_lockfile()
+
+    packages = resolve_packages(
+        manifest_packages,
+        installed_packages,
+        package_filters,
+        is_update
+    )
+
+    if is_update:
+        # Packages that are in the manifest and in the plan (to be installed/updated)
+        packages_to_update = set(packages.keys())
+
+        deleted_packages = [
+            k for k in installed_packages.keys() if k not in manifest_packages
+        ]
+
+        for pkg_path in deleted_packages:
+            packages[pkg_path] = {
+                "to_delete": True  # special flag
+            }
+
+        # Remove any lockfile entry that:
+        # 1. Is not in the manifest (deleted package)
+        # 2. Is about to be updated (in the plan)
+        installed_packages = {
+            k: v for k, v in installed_packages.items()
+            if k not in packages_to_update and k in manifest_packages
+        }
+
+        for pkg_path in deleted_packages:
+            if os.path.lexists(pkg_path):
+                logger.info(f"Removing deleted package from project: {pkg_path}")
+                remove_path_forced(pkg_path)
+
+    if packages:
+        run_package_installers(packages, installed_packages, cache_dir, n_workers, is_force)
+    else:
+        logger.info("No packages to install/update")
+
+    finalize_install(installed_packages)
+
+    logger.info(f"Total time: {time.perf_counter() - tic_total:0.2f} seconds")
+
 
 def main() -> None:
     parser = argparse.ArgumentParser()
