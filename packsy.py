@@ -91,40 +91,34 @@ def git_clone_with_progress(cmd, pkg_index):
 
         for stage in stages:
             if line.startswith(stage):
-                try:
-                    rest = line.split(":", 1)[1].strip()
+                # Step 1: remove trailing ', done' if present
+                line = line.replace(", done", "")
 
-                    percent = ""
-                    counts = ""
-                    size = ""
-                    speed = ""
+                # Step 2: split action and rest
+                action_part, rest = line.split(":", 1)
+                action = action_part.strip()
 
-                    if "%" in rest:
-                        percent = rest.split("%")[0].split()[-1] + "%"
+                # Step 3: extract percentage (assume first '%')
+                pct_index = rest.find("%")
+                pct = rest[:pct_index+1].strip() if pct_index != -1 else ""
 
-                    if "(" in rest and ")" in rest:
-                        counts = rest.split("(")[1].split(")")[0]
+                # Step 4: extract count (inside parentheses)
+                count_start = rest.find("(")
+                count_end = rest.find(")")
+                count = rest[count_start+1:count_end] if count_start != -1 and count_end != -1 else ""
 
-                    if "," in rest:
-                        parts = [p.strip() for p in rest.split(",")]
+                # Step 5: extract optional size and speed
+                size, speed = "", ""
+                if "," in rest[count_end:]:
+                    optional = rest[count_end+1:].strip().replace(",","")
+                    if "|" in optional:
+                        size, speed = [x.strip() for x in optional.split("|")]
+                    else:
+                        size = optional.strip()
 
-                        if len(parts) >= 2 and "iB" in parts[1]:
-                            size, speed = parts[1].split('|')
-                            size = size.strip()
-                            speed = speed.strip()
-
-                        counts_fmt = f"({counts})" if counts else ""
-
-                        size_fmt = f"{size:<12}" if size else " " * 12
-                        speed_fmt = f"{speed:<12}" if speed else ""
-
-                    text = f"{stage:<{max_stage_len}} {percent:>4} {counts_fmt:<15} {size_fmt} {speed_fmt}"
-
-                    status_queue.put((pkg_index, text))
-
-                except Exception:
-                    status_queue.put((pkg_index, line))
-
+                # Step 6: print aligned
+                text = f"cloning - {action.lower():<{max_stage_len+1}} {pct:>4} {count:>13} {size:>13} {speed:>13}"
+                status_queue.put((pkg_index, text))
                 break
 
     rc = p.wait()
@@ -323,7 +317,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         
         if tmp.exists():
             logger.debug(f"Removing existing temporary directory {tmp}")
-            shutil.rmtree(tmp, ignore_errors=True)
+            remove_path_forced(logger, tmp)
 
         git_util_clone_bare(package_config["url"], tmp, i)
 
@@ -369,7 +363,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         tmp = checkout_cache_dir.parent / (checkout_cache_dir.name + ".tmp")
         if tmp.exists():
             logger.debug(f"Removing existing temporary directory {tmp}")
-            shutil.rmtree(tmp, ignore_errors=True)
+            remove_path_forced(logger, tmp)
 
         git_util_clone(repo_cache_dir, tmp, i)
         git_util_checkout(tmp, resolved_ref["sha"])
