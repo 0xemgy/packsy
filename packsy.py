@@ -1,5 +1,6 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import fnmatch
 import logging
 import os
@@ -23,6 +24,7 @@ GITIGNORE_START_SENTINEL = "# packsy start (auto-generated, do not edit)"
 GITIGNORE_END_SENTINEL = "# packsy end (auto-generated, do not edit)"
 
 status_queue = queue.Queue()
+logger = logging.getLogger("packsy")
 
 def printer_thread(packages, max_path_len):
     N = len(packages)
@@ -272,7 +274,7 @@ def update_gitignore(packages):
         with open(GITIGNORE, "w") as f:
             f.write(content)
 
-def remove_path_forced(logger, path):
+def remove_path_forced(path):
     if os.path.lexists(path):
         if Path(path).is_symlink():
             logger.debug(f"Removing existing symlink {path}")
@@ -285,7 +287,7 @@ def remove_path_forced(logger, path):
             Path(path).unlink()
     
 
-def process_package(logger, package_path, package_config, cache_dir, i, N, max_path_len, force=False):
+def process_package(package_path, package_config, cache_dir, i, N, max_path_len, force=False):
     tic = time.perf_counter()
 
     status_queue.put((i, "processing"))
@@ -295,13 +297,13 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
     if force and repo_cache_dir.exists():
         logger.debug(f"--force removing cache repo {repo_cache_dir}")
-        remove_path_forced(logger, repo_cache_dir)
+        remove_path_forced(repo_cache_dir)
 
     logger.debug(f"Checking cache for {package_path} at {repo_cache_dir}")
 
     if repo_cache_dir.exists() and not git_repo_is_valid(repo_cache_dir):
         logger.debug(f"Cached bare repo invalid, removing {repo_cache_dir}")
-        remove_path_forced(logger, repo_cache_dir)
+        remove_path_forced(repo_cache_dir)
 
     if not repo_cache_dir.exists():
         status_queue.put((i, "cloning"))
@@ -312,12 +314,12 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         
         if tmp.exists():
             logger.debug(f"Removing existing temporary directory {tmp}")
-            remove_path_forced(logger, tmp)
+            remove_path_forced(tmp)
         git_util_clone(package_config["url"], tmp, i)
 
         if repo_cache_dir.exists():
             logger.debug(f"Removing existing cache directory {repo_cache_dir}")
-            remove_path_forced(logger, repo_cache_dir)
+            remove_path_forced(repo_cache_dir)
 
         tmp.rename(repo_cache_dir)    
     elif package_config["is_fresh"]:
@@ -343,11 +345,11 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
     if force and checkout_cache_dir.exists():
         logger.debug(f"--force removing checkout cache {checkout_cache_dir}")
-        remove_path_forced(logger, checkout_cache_dir)
+        remove_path_forced(checkout_cache_dir)
 
     if checkout_cache_dir.exists() and not git_checkout_is_valid(checkout_cache_dir):
         logger.debug(f"Cached checkout invalid, removing {checkout_cache_dir}")
-        remove_path_forced(logger, checkout_cache_dir)
+        remove_path_forced(checkout_cache_dir)
 
     if not checkout_cache_dir.exists():
         status_queue.put((i, "checkout"))
@@ -357,7 +359,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
         tmp = checkout_cache_dir.parent / (checkout_cache_dir.name + ".tmp")
         if tmp.exists():
             logger.debug(f"Removing existing temporary directory {tmp}")
-            remove_path_forced(logger, tmp)
+            remove_path_forced(tmp)
 
         git_util_clone(repo_cache_dir, tmp, i)
         git_util_checkout(tmp, resolved_ref["sha"])
@@ -365,7 +367,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
 
         if checkout_cache_dir.exists():
             logger.debug(f"Removing existing checkout cache directory {checkout_cache_dir}")
-            remove_path_forced(logger, checkout_cache_dir)
+            remove_path_forced(checkout_cache_dir)
 
         tmp.rename(checkout_cache_dir)
     else:
@@ -377,7 +379,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
             logger.debug(f"Symlink for {package_path} already exists and is correct, skipping")
         else:
             if os.path.lexists(package_path):
-                remove_path_forced(logger, package_path)
+                remove_path_forced(package_path)
 
             logger.debug(f"Creating symlink for {package_path} to {checkout_cache_dir}")
             Path(package_path).parent.mkdir(parents=True, exist_ok=True)
@@ -388,7 +390,7 @@ def process_package(logger, package_path, package_config, cache_dir, i, N, max_p
             logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
             if Path(package_path).exists() or Path(package_path).is_symlink():
-                remove_path_forced(logger, package_path)
+                remove_path_forced(package_path)
 
             logger.debug(f"Copying {checkout_cache_dir} to {package_path}")
             shutil.copytree(str(checkout_cache_dir), str(package_path))
@@ -422,7 +424,7 @@ def filter_manifest_packages(manifest_packages: dict, patterns: list[str]) -> di
                 filtered[pkg_key] = manifest_packages[pkg_key]
     return filtered
 
-def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filters: list[str], force: bool=False) -> None:
+def install(is_fresh: bool, is_force: bool, n_workers: int, package_filters: list[str]) -> None:
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
@@ -472,9 +474,9 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     printer = threading.Thread(target=printer_thread, args=(package_list, max_path_len), daemon=True)
     printer.start()
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
+    with ThreadPoolExecutor(max_workers=n_workers) as executor:
         futures = [
-            executor.submit(process_package, logger, package_path, package_config, cache_dir, i, len(packages), max_path_len, force)
+            executor.submit(process_package, package_path, package_config, cache_dir, i, len(packages), max_path_len, is_force)
             for i, (package_path, package_config) in enumerate(packages.items())
         ]
 
@@ -499,21 +501,45 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["install", "update"], help="Command to execute")
     parser.add_argument("package_filters", nargs="*", help="Optional package paths (supports wildcards)")
-    parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument("--workers", type=int, default=os.cpu_count(),help="Number of worker threads")
-    parser.add_argument("--force", action="store_true", help="Force re-clone and ignore cache")
+    parser.add_argument("--force", action="store_true", help="Force cache reset and reinstallation of packages")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(message)s")
+    # Ensure the cache directory exists
+    cache_dir = determine_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Path for log file
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_file = cache_dir / f"packsy_{timestamp}.log"
+
+    # Configure the global logger
     logger = logging.getLogger("packsy")
+    logger.setLevel(logging.DEBUG)  # or INFO
+
+    # Console handler (optional)
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(logging.INFO)
+    console_formatter = logging.Formatter("%(message)s")
+    console_handler.setFormatter(console_formatter)
+    logger.addHandler(console_handler)
+
+    # File handler
+    file_handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    file_handler.setLevel(logging.DEBUG)  # log everything to file
+    file_formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    )
+    file_handler.setFormatter(file_formatter)
+    logger.addHandler(file_handler)
 
     try:
         if args.command == "install":
             logger.info("Running packsy install")
-            install(logger, False, args.workers, args.package_filters, args.force)
+            install(False, args.force, args.workers, args.package_filters)
         elif args.command == "update":
             logger.info("Running packsy update")
-            install(logger, True, args.workers, args.package_filters, args.force)
+            install(True, args.force, args.workers, args.package_filters)
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
