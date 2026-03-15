@@ -4,6 +4,7 @@ import fnmatch
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -91,32 +92,22 @@ def git_clone_with_progress(cmd, pkg_index):
 
         for stage in stages:
             if line.startswith(stage):
-                # Step 1: remove trailing ', done' if present
-                line = line.replace(", done", "")
+                pattern = re.compile(r"""
+                    ^(?P<action>[^:]+):\s*          
+                    (?P<pct>\d+%)\s*                
+                    \((?P<count>\d+/\d+)\)          
+                    (?:,\s*(?P<size>[\d.]+\s+\w+)\s*\|\s*(?P<speed>[\d.]+\s+\w+/s))?
+                    (?:,\s*done)?$                  
+                """, re.VERBOSE)
 
-                # Step 2: split action and rest
-                action_part, rest = line.split(":", 1)
-                action = action_part.strip()
+                m = pattern.match(line)
+                if m:
+                    action = m.group("action")
+                    pct = m.group("pct")
+                    count = m.group("count")
+                    size = m.group("size") or ""
+                    speed = m.group("speed") or ""
 
-                # Step 3: extract percentage (assume first '%')
-                pct_index = rest.find("%")
-                pct = rest[:pct_index+1].strip() if pct_index != -1 else ""
-
-                # Step 4: extract count (inside parentheses)
-                count_start = rest.find("(")
-                count_end = rest.find(")")
-                count = rest[count_start+1:count_end] if count_start != -1 and count_end != -1 else ""
-
-                # Step 5: extract optional size and speed
-                size, speed = "", ""
-                if "," in rest[count_end:]:
-                    optional = rest[count_end+1:].strip().replace(",","")
-                    if "|" in optional:
-                        size, speed = [x.strip() for x in optional.split("|")]
-                    else:
-                        size = optional.strip()
-
-                # Step 6: print aligned
                 text = f"cloning - {action.lower():<{max_stage_len+1}} {pct:>4} {count:>13} {size:>13} {speed:>13}"
                 status_queue.put((pkg_index, text))
                 break
@@ -431,13 +422,13 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
     tic_total = time.perf_counter()
 
     with open(PACKSY_TOML, "rb") as f:
-        logger.info(f"Reading project manifest {Path(PACKSY_TOML).resolve()}")
+        logger.info(f"Project manifest {Path(PACKSY_TOML).resolve()}")
         data = toml.load(f)
 
     manifest_packages = data["packages"]
 
     cache_dir = determine_cache_dir()
-    logger.info(f"Using cache directory: {cache_dir}")
+    logger.info(f"Cache: {cache_dir}")
 
     installed_packages = load_lockfile()
 
@@ -471,8 +462,6 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
             if k not in installed_packages_to_be_updated
     }
 
-    logger.info(f"Installing {len(packages)} packages with {workers} workers")
-
     max_path_len    = max(len(p) for p in packages.keys())
     package_list = list(packages.keys())
 
@@ -490,13 +479,13 @@ def install(logger: logging.Logger, is_fresh: bool, workers: int, package_filter
             installed_packages[package_path] = package_config
 
 
-    logger.info(f"Writing lockfile to {Path(PACKSY_LOCK_TOML).resolve()}")
+    logger.info(f"Lockfile: {Path(PACKSY_LOCK_TOML).resolve()}")
 
     installed_packages = dict(sorted(installed_packages.items()))
 
     write_lockfile(installed_packages, PACKSY_LOCK_TOML)
 
-    logger.info(f"Updating {Path(GITIGNORE).resolve()}")
+    logger.info(f"gitignore: {Path(GITIGNORE).resolve()}")
     update_gitignore(installed_packages)
     
     toc_total = time.perf_counter()
