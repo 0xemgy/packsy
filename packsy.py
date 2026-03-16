@@ -33,7 +33,7 @@ def printer_thread(packages, max_path_len):
 
     for i, pkg in enumerate(packages):
         pkg_fmt = f"{pkg:<{max_path_len}}"
-        print(f"[{i+1:0{len(str(N))}d}/{N}] {pkg_fmt}: pending")
+        logger.info(f"[{i+1:0{len(str(N))}d}/{N}] {pkg_fmt}: pending")
 
     sys.stdout.flush()
 
@@ -545,7 +545,7 @@ def check_package_dependencies_semver(installed_packages: dict):
         manifest_path = pkg_path / f"{pkg_name}.toml"
 
         if not manifest_path.exists():
-            print(f"{manifest_path}:1:1: warning: missing package toml, skipping dependency check")
+            logger.info(f"{manifest_path}:1:1: warning: missing package toml, skipping dependency check")
             warnings_found = True
             continue
 
@@ -553,7 +553,7 @@ def check_package_dependencies_semver(installed_packages: dict):
             with open(manifest_path, "rb") as f:
                 pkg_data = toml.load(f)
         except Exception as e:
-            print(f"{manifest_path}:1:1: warning: failed to read package toml: {e}")
+            logger.info(f"{manifest_path}:1:1: warning: failed to read package toml: {e}")
             warnings_found = True
             continue
 
@@ -562,13 +562,13 @@ def check_package_dependencies_semver(installed_packages: dict):
         for dep_name, dep_spec in dependencies.items():
             dep_path = name_to_path.get(dep_name)
             if not dep_path:
-                print(f"{manifest_path}:1:1: warning: dependency missing: {dep_name} (requires {dep_spec})")
+                logger.info(f"{manifest_path}:1:1: warning: dependency missing: {dep_name} (requires {dep_spec})")
                 warnings_found = True
                 continue
 
             dep_manifest = dep_path / f"{dep_name}.toml"
             if not dep_manifest.exists():
-                print(f"{manifest_path}:1:1: warning: dependency toml missing: {dep_name} (requires {dep_spec})")
+                logger.info(f"{manifest_path}:1:1: warning: dependency toml missing: {dep_name} (requires {dep_spec})")
                 warnings_found = True
                 continue
 
@@ -577,21 +577,21 @@ def check_package_dependencies_semver(installed_packages: dict):
                     dep_data = toml.load(f)
                     dep_version = dep_data.get("version")
             except Exception as e:
-                print(f"{manifest_path}:1:1: warning: could not read version for dependency {dep_name}: {e}")
+                logger.info(f"{manifest_path}:1:1: warning: could not read version for dependency {dep_name}: {e}")
                 warnings_found = True
                 continue
 
             if not dep_version:
-                print(f"{manifest_path}:1:1: warning: dependency version unknown: {dep_name}")
+                logger.info(f"{manifest_path}:1:1: warning: dependency version unknown: {dep_name}")
                 warnings_found = True
                 continue
 
             try:
                 if not semver.VersionInfo.parse(dep_version).match(dep_spec):
-                    print(f"{manifest_path}:1:1: warning: dependency version mismatch: {dep_name} requires {dep_spec}, installed {dep_version}")
+                    logger.info(f"{manifest_path}:1:1: warning: dependency version mismatch: {dep_name} requires {dep_spec}, installed {dep_version}")
                     warnings_found = True
             except Exception as e:
-                print(f"{manifest_path}:1:1: warning: dependency check error for {dep_name}: {e}")
+                logger.info(f"{manifest_path}:1:1: warning: dependency check error for {dep_name}: {e}")
                 warnings_found = True
 
     if not warnings_found:
@@ -664,7 +664,12 @@ def main() -> None:
 
     # Path for log file
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_file = cache_dir / f"packsy_{timestamp}.log"
+    log_dir = cache_dir / "logs"
+
+    if not log_dir.exists():
+        Path.mkdir(log_dir)
+
+    log_file = log_dir / f"packsy_{timestamp}.log"
 
     # Configure the global logger
     logger = logging.getLogger("packsy")
@@ -694,7 +699,7 @@ def main() -> None:
             logger.info("Running packsy update")
             install(True, args.force, args.workers, args.package_filters)
     except Exception as e:
-        print(f"Error: {e}", file=sys.stderr)
+        logger.info(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
     sys.exit(0)
 
