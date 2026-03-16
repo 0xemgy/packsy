@@ -6,6 +6,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import semver
 import shutil
 import stat
 import subprocess
@@ -149,6 +150,12 @@ def git_util_lfs_pull(repo_dir: Path, pkg_index=None):
 def git_util_get_head_sha(repo_dir):
     return subprocess.check_output(
         ["git", "-C", str(repo_dir), "rev-parse", "HEAD"],
+        text=True
+    ).strip()
+
+def git_util_get_commit_sha(repo_dir, ref):
+    return subprocess.check_output(
+        ["git", "-C", str(repo_dir), "rev-parse", f"{ref}^{{commit}}"],
         text=True
     ).strip()
 
@@ -403,7 +410,7 @@ def process_package(package_path, package_config, cache_dir, i, force=False):
             Path(package_path).symlink_to(checkout_cache_dir, target_is_directory=True)
     else:
         status_queue.put((i, "copying"))
-        if  Path(package_path).exists() and not Path(package_path).is_symlink() and git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"]:
+        if  Path(package_path).exists() and not Path(package_path).is_symlink() and (git_util_get_head_sha(Path(package_path)) == resolved_ref["sha"] or git_util_get_head_sha(Path(package_path)) == git_util_get_commit_sha(Path(package_path), resolved_ref["sha"])):
             logger.debug(f"{package_path} already exists and is at the correct commit, skipping")
         else:
             if Path(package_path).exists() or Path(package_path).is_symlink():
@@ -522,6 +529,74 @@ def finalize_install(installed_packages):
     logger.info(f"gitignore: {Path(GITIGNORE).resolve()}")
     update_gitignore(installed_packages)
 
+def check_package_dependencies_semver(installed_packages: dict):
+    """
+    GCC/Clang style dependency check.
+    Prints warnings in the format:
+        <file>:<line>:<col>: <type>: <message>
+    """
+
+    name_to_path = {Path(p).name: Path(p) for p in installed_packages}
+    warnings_found = False
+
+    for pkg_path_str, pkg_config in installed_packages.items():
+        pkg_path = Path(pkg_path_str)
+        pkg_name = pkg_path.name
+        manifest_path = pkg_path / f"{pkg_name}.toml"
+
+        if not manifest_path.exists():
+            print(f"{manifest_path}:1:1: warning: missing package toml, skipping dependency check")
+            warnings_found = True
+            continue
+
+        try:
+            with open(manifest_path, "rb") as f:
+                pkg_data = toml.load(f)
+        except Exception as e:
+            print(f"{manifest_path}:1:1: warning: failed to read package toml: {e}")
+            warnings_found = True
+            continue
+
+        dependencies = pkg_data.get("dependencies", {})
+
+        for dep_name, dep_spec in dependencies.items():
+            dep_path = name_to_path.get(dep_name)
+            if not dep_path:
+                print(f"{manifest_path}:1:1: warning: dependency missing: {dep_name} (requires {dep_spec})")
+                warnings_found = True
+                continue
+
+            dep_manifest = dep_path / f"{dep_name}.toml"
+            if not dep_manifest.exists():
+                print(f"{manifest_path}:1:1: warning: dependency toml missing: {dep_name} (requires {dep_spec})")
+                warnings_found = True
+                continue
+
+            try:
+                with open(dep_manifest, "rb") as f:
+                    dep_data = toml.load(f)
+                    dep_version = dep_data.get("version")
+            except Exception as e:
+                print(f"{manifest_path}:1:1: warning: could not read version for dependency {dep_name}: {e}")
+                warnings_found = True
+                continue
+
+            if not dep_version:
+                print(f"{manifest_path}:1:1: warning: dependency version unknown: {dep_name}")
+                warnings_found = True
+                continue
+
+            try:
+                if not semver.VersionInfo.parse(dep_version).match(dep_spec):
+                    print(f"{manifest_path}:1:1: warning: dependency version mismatch: {dep_name} requires {dep_spec}, installed {dep_version}")
+                    warnings_found = True
+            except Exception as e:
+                print(f"{manifest_path}:1:1: warning: dependency check error for {dep_name}: {e}")
+                warnings_found = True
+
+    if not warnings_found:
+        print("All dependencies satisfied.")
+
 def install(is_update: bool, is_force: bool, n_workers: int, package_filters: list[str]) -> None:
     tic_total = time.perf_counter()
 
@@ -568,6 +643,9 @@ def install(is_update: bool, is_force: bool, n_workers: int, package_filters: li
         logger.info("No packages to install/update")
 
     finalize_install(installed_packages)
+
+    logger.info("Checking dependencies for installed packages...")
+    check_package_dependencies_semver(installed_packages)
 
     logger.info(f"Total time: {time.perf_counter() - tic_total:0.2f} seconds")
 
