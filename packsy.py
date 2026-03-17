@@ -36,7 +36,7 @@ def printer_thread(packages, max_path_len):
 
     for i, pkg in enumerate(packages):
         pkg_fmt = f"{pkg:<{max_path_len}}"
-        logger.debug(f"[{i + 1:0{len(str(N))}d}/{N}] {pkg_fmt}: pending")
+        sys.stdout.write(f"[{i + 1:0{len(str(N))}d}/{N}] {pkg_fmt}: pending\r\n")
 
     sys.stdout.flush()
 
@@ -807,16 +807,14 @@ def main() -> None:
             return
         elif args.command == "install":
             logger.info("Running packsy install")
-            logger.info("")
             install(False, args.force, args.workers, args.package_filters)
         elif args.command == "update":
             logger.info("Running packsy update")
-            logger.info("")
             install(True, args.force, args.workers, args.package_filters)
         elif args.command == "check":
             logger.info("Checking dependencies for installed packages...")
             installed_packages = load_lockfile()
-            check_package_dependencies_semver(installed_packages)    
+            check_package_dependencies_semver(filter_manifest_packages(installed_packages, args.package_filters))    
 
     except Exception as e:
         logger.debug(f"Error: {e}", file=sys.stderr)
