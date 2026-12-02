@@ -12,7 +12,7 @@ from packsy.dependencies import check_dependencies
 from packsy.errors import PackageError, PacksyError
 from packsy.fsutil import ensure_real_parents
 from packsy.git import Progress, ProgressCallback
-from packsy.lockfile import LOCK_NAME, load_lock
+from packsy.lockfile import LOCK_NAME, first_difference, load_lock
 from packsy.manifest import MANIFEST_NAME, find_line, load_manifest
 from packsy.model import LockedPackage, PackageSpec
 from packsy.patterns import select
@@ -84,6 +84,9 @@ def check(project: Project, patterns: list[str], *, remote: bool) -> list[Issue]
     for problem in check_dependencies(project.root, manifest, selected):
         file = os.path.relpath(problem.manifest, project.root).replace(os.sep, "/")
         issues.append(Issue(Severity.ERROR, problem.package, problem.message, file))
+    if (project.root / LOCK_NAME).exists() and (line := first_difference(project.root, lock)):
+        message = "was modified manually (order, format or comments); run 'packsy install' to restore it"
+        issues.append(Issue(Severity.WARNING, "", message, LOCK_NAME, line))
     try:
         if not gitignore.is_current(project.root, {**manifest, **lock}):
             issues.append(Issue(Severity.WARNING, "", "packsy block is outdated; run 'packsy install'", ".gitignore"))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any
 
@@ -63,11 +64,20 @@ def render_lock(packages: dict[str, LockedPackage]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def first_difference(project: Path, packages: dict[str, LockedPackage]) -> int | None:
+    """First line of the lock file which packsy would write differently, or None. Line endings do not matter."""
+    actual = (project / LOCK_NAME).read_text(encoding="utf-8")
+    expected = render_lock(packages)
+    if actual == expected:
+        return None
+    pairs = zip_longest(actual.splitlines(keepends=True), expected.splitlines(keepends=True))
+    return next(i for i, (a, b) in enumerate(pairs, 1) if a != b)
+
+
 def write_lock(project: Path, packages: dict[str, LockedPackage]) -> bool:
     """Write the lock file if its content changed. Returns True if it was written."""
     path = project / LOCK_NAME
-    text = render_lock(packages)
-    if path.exists() and path.read_text(encoding="utf-8") == text:
+    if path.exists() and first_difference(project, packages) is None:
         return False
-    write_atomic(path, text)
+    write_atomic(path, render_lock(packages))
     return True

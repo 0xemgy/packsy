@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,48 @@ class TestCheck:
         box.run("install")
         (box.root / ".gitignore").write_text("")
         assert ".gitignore:1: warning: packsy block is outdated" in box.run("check")
+
+    @pytest.mark.parametrize(
+        ("change", "line"),
+        [
+            (lambda lines: [*lines[:4], lines[5], lines[4], *lines[6:]], 5),
+            (lambda lines: [*lines[:5], "# comment", *lines[5:]], 6),
+            (lambda lines: [line.replace(", sha", ",  sha") for line in lines], 5),
+            (lambda lines: [*lines, ""], 7),
+            (lambda lines: lines[1:], 1),
+            (lambda lines: [*lines[:-1], lines[-1] + "  "], 6),
+        ],
+        ids=["order", "comment", "format", "trailing line", "header", "trailing space"],
+    )
+    def test_modified_lock_file(
+        self, box: Sandbox, remote: Remote, change: Callable[[list[str]], list[str]], line: int
+    ) -> None:
+        entry = {"url": remote.url, "ref": "main"}
+        box.manifest_of({"lib/a": entry, "lib/b": entry})
+        box.run("install")
+        original = box.lock_text
+        path = box.root / "packsy_lock.toml"
+        path.write_text("\n".join(change(original.splitlines())) + "\n", encoding="utf-8", newline="\n")
+        assert f"packsy_lock.toml:{line}: warning: was modified manually" in box.run("check")
+        box.run("install", "--locked")
+        assert box.lock_text != original
+        box.run("install")
+        assert box.lock_text == original
+        assert "everything is consistent" in box.run("check")
+
+    def test_missing_final_newline_of_the_lock_file(self, box: Sandbox, remote: Remote) -> None:
+        box.single(remote)
+        box.run("install")
+        path = box.root / "packsy_lock.toml"
+        path.write_bytes(path.read_bytes().rstrip())
+        assert "packsy_lock.toml:5: warning: was modified manually" in box.run("check")
+
+    def test_line_endings_of_the_lock_file_do_not_matter(self, box: Sandbox, remote: Remote) -> None:
+        box.single(remote)
+        box.run("install")
+        path = box.root / "packsy_lock.toml"
+        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))  # as checked out with core.autocrlf
+        assert "everything is consistent" in box.run("check")
 
     def test_github_annotations(self, box: Sandbox, remote: Remote, monkeypatch: pytest.MonkeyPatch) -> None:
         box.single(remote)
