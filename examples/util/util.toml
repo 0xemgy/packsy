@@ -1,0 +1,4 @@
+version = "0.1.0"
+
+[dependencies]
+c_naming_checker = "0.1.0"
