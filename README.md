@@ -11,7 +11,7 @@ Requirements: Python 3.10 or newer, Git, and Git LFS for packages that use it. W
 With [uv](https://docs.astral.sh/uv/), on any platform:
 
 ```sh
-uv tool install git+https://gitlab.com/tools1451249/packsy.git
+uv tool install git+https://github.com/0xemgy/packsy.git
 ```
 
 Windows, directly from a checkout: add the checkout directory (it contains `packsy.cmd`) to `PATH`. `packsy.cmd` lets uv
@@ -136,7 +136,7 @@ build:
     paths: [.packsy-cache]
   script:
     - apt-get update -qq && apt-get install -y -qq git git-lfs
-    - uv tool install git+https://gitlab.com/tools1451249/packsy.git
+    - uv tool install git+https://github.com/0xemgy/packsy.git
     - export PATH="$HOME/.local/bin:$PATH"
     - packsy install --locked
     - packsy check
@@ -151,13 +151,13 @@ jobs:
     env:
       PACKSY_CACHE: ${{ github.workspace }}/.packsy-cache
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
         with:
           path: .packsy-cache
           key: packsy-${{ hashFiles('packsy_lock.toml') }}
-      - uses: astral-sh/setup-uv@v6
-      - run: uv tool install git+https://gitlab.com/tools1451249/packsy.git
+      - uses: astral-sh/setup-uv@v10.4.0
+      - run: uv tool install git+https://github.com/0xemgy/packsy.git
       - run: packsy install --locked
       - run: packsy check
 ```

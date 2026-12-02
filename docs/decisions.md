@@ -22,7 +22,8 @@ Statuses:
 | 012 | Dependencies are checked, never downloaded | Accepted |
 | 013 | semver and tomli as the only runtime dependencies | Accepted |
 | 014 | uv, with plain Python as fallback | Accepted |
-| 015 | Linux is verified in CI | Accepted |
+| 015 | Linux is verified in CI | Superseded by 016 |
+| 016 | GitHub hosts packsy and runs its CI | Accepted |
 
 ## Deviations from the spec
 
@@ -166,10 +167,22 @@ Statuses:
 - The launcher replaces `sys.path[0]`, so that files in a project cannot shadow modules.
 
 ## ADR-015: Linux is verified in CI
-**Status:** Accepted, 2026-12-02.
+**Status:** Superseded by ADR-016, 2026-12-02.
 
 **Decision**
 - The development PC has neither WSL nor Docker. The Linux jobs of GitLab CI and GitHub Actions run the tests.
 
 **Consequences**
 - Nothing was run on Linux yet. The code is type-checked for both platforms.
+
+## ADR-016: GitHub hosts packsy and runs its CI
+**Status:** Accepted, 2026-12-02.
+
+**Decision**
+- The repository is `0xemgy/packsy` on GitHub. GitHub Actions test Linux and Windows. packsy's own GitLab CI file is removed.
+
+**Why**
+- The user could not run pipelines on GitLab. The packages and the other projects are on GitHub already.
+
+**Consequences**
+- Using packsy *in* GitLab CI stays supported, as the spec requires; the README has an example.
